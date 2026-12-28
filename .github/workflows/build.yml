@@ -57,7 +57,7 @@ jobs:
         with: { name: "linux-${{ matrix.arch }}", path: out }
       - uses: actions/upload-artifact@v5
         if: always()
-        with: { name: "shots-linux-${{ matrix.arch }}", path: shots }
+        with: { name: "linux-${{ matrix.arch }}-shots", path: shots }
 
   macos:
     runs-on: macos-15
