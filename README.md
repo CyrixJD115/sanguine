@@ -62,16 +62,34 @@ Your rank at the end is a blood type. O- is the rarest.
 
 ## Inside
 
-- `render.blood` traces eight rays per character through a raymarched vessel, on every core.
-- `glyph.blood` picks the character whose *shape* best fits what those rays saw.
-- `typeface.blood` is the font: ninety-five characters as pen strokes, inked at whatever size is asked.
-- `screen.blood` turns characters into pixels.
-- `window.blood` is the window. Behind it, `x11.blood` speaks the X11 protocol down its socket,
-  `win32.blood` calls user32 and gdi32, and `appkit.blood` sends messages to AppKit.
-- `sound.blood` synthesizes every sound, for winmm, Core Audio, or a Linux player (`pacat`, `pw-cat`
-  or `aplay`; silent if there is none).
-- `glass.blood` runs the blood on the lens, and `game.blood` is the rules.
-- `lab.blood` plays the game by itself:
+    src/
+      main.blood             the loop: hands in, picture out
+      math.blood             vectors and easing
+      game/
+        game.blood           the rules: enemies, shots, forks, scoring, the boss
+        vessel.blood         the shape of the vessels and where they fork
+        body.blood           every creature, as a shape a ray can hit
+      picture/
+        render.blood         traces eight rays per character, on every core
+        glyph.blood          picks the character whose shape best fits what they saw
+        typeface.blood       the font: ninety-five characters as pen strokes
+        screen.blood         turns characters into pixels
+        glass.blood          the blood on the lens
+        hud.blood            gauges, menus, signs and lettering
+        frame.blood          puts one frame together from all of these
+      window/
+        window.blood         one window, the same to the game on every system
+        x11.blood            Linux: the X11 protocol, straight down its socket
+        win32.blood          Windows: user32 and gdi32
+        appkit.blood         macOS: messages to AppKit
+      sound/
+        sound.blood          synthesizes every sound, and plays it on each system
+    tools/
+      lab.blood              plays the game by itself, to measure and film it
+    docs/                    pictures for this page
 
-      blood run --release sanguine.lab.main -- balance 24
-      blood run --release sanguine.lab.main -- pace 1        # how busy each vessel is
+On Linux, sound goes to `pacat`, `pw-cat` or `aplay`, and the game is silent if there is none. The
+lab answers questions about the game's balance:
+
+    blood run --release sanguine.lab.main -- balance 24
+    blood run --release sanguine.lab.main -- pace 1        # how busy each vessel is
