@@ -1,0 +1,62 @@
+/// Small vector and scalar toolkit used by every other file.
+namespace sanguine
+
+pub const TAU: f32 = 6.2831853
+
+@derive(Copy)
+pub struct V3 { pub x: f32, pub y: f32, pub z: f32 }
+
+@inline pub fn v3(x: f32, y: f32, z: f32) -> V3 { V3 { x, y, z } }
+@inline pub fn V3.add(a: V3, b: V3) -> V3 { V3 { x: a.x + b.x, y: a.y + b.y, z: a.z + b.z } }
+@inline pub fn V3.sub(a: V3, b: V3) -> V3 { V3 { x: a.x - b.x, y: a.y - b.y, z: a.z - b.z } }
+@inline pub fn V3.scale(a: V3, k: f32) -> V3 { V3 { x: a.x * k, y: a.y * k, z: a.z * k } }
+@inline pub fn V3.mad(a: V3, b: V3, k: f32) -> V3 { V3 { x: a.x + b.x * k, y: a.y + b.y * k, z: a.z + b.z * k } }
+@inline pub fn V3.mul(a: V3, b: V3) -> V3 { V3 { x: a.x * b.x, y: a.y * b.y, z: a.z * b.z } }
+@inline pub fn V3.dot(a: V3, b: V3) -> f32 { a.x * b.x + a.y * b.y + a.z * b.z }
+@inline pub fn V3.len(a: V3) -> f32 { a.dot(a).sqrt() }
+@inline pub fn V3.unit(a: V3) -> V3 { a.scale(1.0 / (a.dot(a) + 0.000000001).sqrt()) }
+@inline pub fn V3.cross(a: V3, b: V3) -> V3 {
+    V3 { x: a.y * b.z - a.z * b.y, y: a.z * b.x - a.x * b.z, z: a.x * b.y - a.y * b.x }
+}
+@inline pub fn V3.lerp(a: V3, b: V3, k: f32) -> V3 {
+    V3 { x: a.x + (b.x - a.x) * k, y: a.y + (b.y - a.y) * k, z: a.z + (b.z - a.z) * k }
+}
+
+@inline pub fn minf(a: f32, b: f32) -> f32 { if a < b { a } else { b } }
+@inline pub fn maxf(a: f32, b: f32) -> f32 { if a > b { a } else { b } }
+@inline pub fn clampf(x: f32, lo: f32, hi: f32) -> f32 { if x < lo { lo } else if x > hi { hi } else { x } }
+@inline pub fn sat(x: f32) -> f32 { clampf(x, 0.0, 1.0) }
+@inline pub fn mix(a: f32, b: f32, k: f32) -> f32 { a + (b - a) * k }
+@inline pub fn smooth(lo: f32, hi: f32, x: f32) -> f32 {
+    let t = sat((x - lo) / (hi - lo))
+    t * t * (3.0 - 2.0 * t)
+}
+/// Smooth minimum: melts two distance fields together, which is what makes things look wet.
+@inline pub fn smin(a: f32, b: f32, k: f32) -> f32 {
+    let h = maxf(k - (a - b).abs(), 0.0) / k
+    minf(a, b) - h * h * k * 0.25
+}
+/// Moves `x` toward `goal` at `rate` per second, independent of frame rate.
+@inline pub fn ease(x: f32, goal: f32, rate: f32, dt: f32) -> f32 { goal + (x - goal) * (-rate * dt).exp() }
+
+/// Angle of (x, y) in turns, `0..1`, good to about 0.0001.
+@inline pub fn turn(y: f32, x: f32) -> f32 {
+    let ax = x.abs()
+    let ay = y.abs()
+    let a = minf(ax, ay) / (maxf(ax, ay) + 0.0000001)
+    let s = a * a
+    let r = ((-0.0464964749 * s + 0.15931422) * s - 0.327622764) * s * a + a
+    if ay > ax { r = 1.57079637 - r }
+    if x < 0.0 { r = 3.14159274 - r }
+    if y < 0.0 { r = 6.2831853 - r }
+    sat(r * 0.159154943)
+}
+
+/// Integer hash to `0..1`.
+@overflow(wrap) @inline
+pub fn hash01(a: u32, b: u32) -> f32 {
+    let h: u32 = a * 374761393 + b * 668265263
+    h = (h ^ (h >> 13)) * 1274126177
+    h = h ^ (h >> 16)
+    (h & 0xffffff).to_f32() / 16777216.0
+}

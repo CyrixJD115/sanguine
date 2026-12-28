@@ -1,0 +1,78 @@
+/// The game's own typeface: ninety-five characters as pen strokes. Being strokes and not a picture
+/// they come out clean at every size, from the four-pixel tissue of the walls up to the lettering.
+namespace sanguine
+
+/// Strokes from space to `~`. A stroke is a run of points, each a column 0..8 and a row 0..f;
+/// capitals stand on row b, reach up to row 2, and tails hang to row e.
+priv const STROKES: [str; 95] = [
+    "", "4248 4b4b", "3235 5255", "322b 625b 0585 0888", "7452321415365678795b3b19 414c", "721b 1232341412 59797b5b59", "7b24325254181a2b4b78", "4245",
+    "6144496c", "2144492c", "444a 1579 7519", "444a 1777", "4b3d", "1777", "4b4b", "711c",
+    "325274795b3b191432 4647", "14424b 1b7b", "14325274751b7b", "14325274755678795b3b19 3656", "5b521878", "7212165678795b3b19", "74523214193b5b7978563618", "12723b",
+    "32527456361432 3618193b5b797856", "7557371514325274795b3b19", "4646 4a4a", "4646 4a3d", "74177a", "1676 1979", "14771a", "14325274754748 4b4b",
+    "595535262839597874523214193b6b", "1b427b 2868", "161252746556 1656687a5b1b16", "74523214193b5b79", "121b4b79744212", "72121b7b 1656", "72121b 1656", "74523214193b5b797747",
+    "121b 727b 1676", "2262 424b 2b6b", "3272 62694b3b19", "121b 7217 357b", "121b7b", "1b1247727b", "1b127b72", "325274795b3b191432",
+    "1b125274755717", "325274795b3b191432 587d", "1b125274755717 477b", "7452321415365678795b3b19", "0282 424b", "12193b5b7972", "124b72", "022b456b82",
+    "127b 721b", "124672 464b", "12721b7b", "61313c6c", "117c", "21515c2c", "154275", "0d8d",
+    "3254", "2555777b 7838191a3b5b79", "121b 17355577795b3b19", "77553517193b5b79", "727b 77553517193b5b79", "187877553517193b6b7a", "7252444b 1676", "757c5e2e 77553517193b5b79",
+    "121b 173555777b", "25454b 1b7b 4242", "35555c3e1e 5252", "121b 6518 377b", "22424a5b7b", "0b05 061535464b 465575868b", "151b 173555777b", "355577795b3b191735",
+    "151e 17355577795b3b19", "757e 77553517193b5b79", "151b 18355576", "76552516172868797a6b2b1a", "32395b7b 1575", "15193b5b79 757b", "154b75", "052b476b85",
+    "157b 751b", "154b 753d1e", "15751b7b", "6151424527494b5c6c", "414d", "2131424567494b3c2c", "182737586877",
+]
+
+@inline priv fn hex(b: u8) -> f32 { (if b >= 'a' { b - 'a' + 10 } else { b - '0' }).to_f32() }
+
+/// Distance from a point to a stroke's segment.
+@inline priv fn seg_far(px: f32, py: f32, ax: f32, ay: f32, bx: f32, by: f32) -> f32 {
+    let dx = bx - ax
+    let dy = by - ay
+    let k = clampf(((px - ax) * dx + (py - ay) * dy) / maxf(dx * dx + dy * dy, 0.0001), 0.0, 1.0)
+    let ex = px - ax - dx * k
+    let ey = py - ay - dy * k
+    (ex * ex + ey * ey).sqrt()
+}
+
+/// Adds the ink of one character to `out`, `w` x `h` pixels of 0..255. With `fill` it is stretched
+/// to reach the edges of its cell, so a picture made of characters has no gaps between its rows.
+pub fn pen(mut out: Vec<u8>, ch: u64, w: u64, h: u64, fill: bool) {
+    let base = out.len()
+    for _ in 0..w * h { out.push(0u8) }
+    let sx = w.to_f32() * 0.1
+    let sy = h.to_f32() / 16.0 * (if fill { 1.24 } else { 1.0 })
+    let lift: f32 = if fill { -1.05 } else { 0.5 }
+    let half = maxf(w.to_f32() * 0.115 + 0.35, 0.95) * 0.5
+    for stroke in STROKES[ch - 32].split(" ") {
+        let p: [u8] = stroke
+        let n = p.len() / 2
+        for k in 1..n {
+            let ax = (hex(p[k * 2 - 2]) + 1.0) * sx
+            let ay = (hex(p[k * 2 - 1]) + lift) * sy
+            let bx = (hex(p[k * 2]) + 1.0) * sx
+            let by = (hex(p[k * 2 + 1]) + lift) * sy
+            for y in 0..h {
+                for x in 0..w {
+                    let d = seg_far(x.to_f32() + 0.5, y.to_f32() + 0.5, ax, ay, bx, by)
+                    let ink = (sat(half + 0.5 - d) * 255.0).to_u8()
+                    let at = base + y * w + x
+                    if ink > out[at] { out[at] = ink }
+                }
+            }
+        }
+    }
+}
+
+/// How much ink each character puts in each of the eight parts of its cell: what the picture is
+/// matched against, measured from the very shapes that will be drawn.
+pub fn measure_ink() -> Vec<f32> {
+    let ink: Vec<f32> = Vec.with_capacity(760)
+    let tile: Vec<u8> = []
+    for ch in 32u64..127 {
+        tile.clear()
+        pen(mut tile, ch, 16, 32, true)
+        for part in 0u64..8 {
+            let sum: f32 = 0.0
+            for y in 0u64..8 { for x in 0u64..8 { sum += tile[((part / 2) * 8 + y) * 16 + (part % 2) * 8 + x].to_f32() } }
+            ink.push(sum / 16320.0)
+        }
+    }
+    ink
+}

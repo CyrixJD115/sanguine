@@ -1,0 +1,243 @@
+/// The window on macOS: AppKit, spoken to in its own language of messages. The frameworks are opened
+/// while running, so the game can be built without them.
+namespace sanguine
+
+pub struct AppKit {
+    /// `objc_msgSend`, through which everything is said.
+    say: u64 = 0
+    objc: u64 = 0
+    app: u64 = 0
+    wnd: u64 = 0
+    view: u64 = 0
+    layer: u64 = 0
+    mode: u64 = 0
+    space: u64 = 0
+    images: Images = Images {}
+    scale: f64 = 1.0
+    high: f64 = 0.0
+    focus: bool = false
+    shifted: bool = false
+}
+
+@derive(Copy)
+priv struct Images { data: u64 = 0, provider: u64 = 0, image: u64 = 0, free: u64 = 0, push: u64 = 0, pop: u64 = 0 }
+
+@repr(C) @derive(Copy)
+pub struct MacPoint { x: f64, y: f64 }
+@repr(C) @derive(Copy)
+pub struct MacRect { x: f64, y: f64, w: f64, h: f64 }
+
+pub shareable extern service Mac {
+    fn dlopen(path: std.ffi.CStr, flags: i32) -> u64 = "dlopen"
+    fn dlsym(lib: u64, name: std.ffi.CStr) -> u64 = "dlsym"
+    @indirect fn name(fp: u64, s: std.ffi.CStr) -> u64
+    @indirect fn msg(fp: u64, to: u64, what: u64) -> u64
+    @indirect fn msg_u(fp: u64, to: u64, what: u64, a: u64) -> u64
+    @indirect fn msg_f(fp: u64, to: u64, what: u64, a: f64) -> u64
+    @indirect fn msg_s(fp: u64, to: u64, what: u64, a: std.ffi.CStr) -> u64
+    @indirect fn msg_get_f(fp: u64, to: u64, what: u64) -> f64
+    @indirect fn msg_get_point(fp: u64, to: u64, what: u64) -> MacPoint
+    @indirect fn msg_get_rect(fp: u64, to: u64, what: u64) -> MacRect
+    @indirect fn msg_open(fp: u64, to: u64, what: u64, move at: MacRect, style: u64, backing: u64, later: u8) -> u64
+    @indirect fn msg_next(fp: u64, to: u64, what: u64, mask: u64, until: u64, mode: u64, take: u8) -> u64
+    @indirect fn queue_open(fp: u64, kind: MacSound, back: std.ffi.CFn<fn(u64, u64, u64)>, user: u64, run: u64, mode: u64, flags: u32, mut out: Slot) -> i32
+    @indirect fn queue_room(fp: u64, queue: u64, size: u32, mut out: Slot) -> i32
+    @indirect fn queue_give(fp: u64, queue: u64, piece: u64, n: u32, kinds: u64) -> i32
+    @indirect fn queue_start(fp: u64, queue: u64, when: u64) -> i32
+    @indirect fn queue_end(fp: u64, queue: u64, now: u8) -> i32
+    @c_symbol("sanguine_piece_done") fn piece_done() -> std.ffi.CFn<fn(u64, u64, u64)>
+    @indirect fn none(fp: u64) -> u64
+    @indirect fn one(fp: u64, a: u64) -> u64
+    @indirect fn data(fp: u64, a: u64, @ptr px: [u32], n: i64) -> u64
+    @indirect fn image(fp: u64, w: u64, h: u64, bits: u64, each: u64, line: u64, space: u64, info: u32, provider: u64, decode: u64, smooth: u8, intent: i32) -> u64
+}
+
+priv const EVERY: u64 = 0xffff_ffff_ffff_ffff
+
+priv fn mac_sel(m: AppKit, s: std.ffi.CStr) -> u64 needs { Mac } { Mac.name(m.objc, s) }
+priv fn AppKit.tell(m: AppKit, to: u64, what: std.ffi.CStr) -> u64 needs { Mac } { Mac.msg(m.say, to, mac_sel(m, what)) }
+priv fn AppKit.give(m: AppKit, to: u64, what: std.ffi.CStr, a: u64) -> u64 needs { Mac } { Mac.msg_u(m.say, to, mac_sel(m, what), a) }
+
+pub fn appkit_open(mut w: Window, title: str) -> Option<str> needs { Mac } {
+    if !(std.os.target() is .MacOs) { return .None }
+    let _ = Mac.dlopen(c"/System/Library/Frameworks/QuartzCore.framework/QuartzCore", 9)
+    let _ = Mac.dlopen(c"/System/Library/Frameworks/CoreGraphics.framework/CoreGraphics", 9)
+    let kit = Mac.dlopen(c"/System/Library/Frameworks/AppKit.framework/AppKit", 9)
+    if kit == 0 { return .Some("macOS has no AppKit here") }
+    // -2 looks through everything open.
+    let all: u64 = 0xffff_ffff_ffff_fffe
+    let class = Mac.dlsym(all, c"objc_getClass")
+    w.m.say = Mac.dlsym(all, c"objc_msgSend")
+    w.m.objc = Mac.dlsym(all, c"sel_registerName")
+    w.m.images = Images {
+        data: Mac.dlsym(all, c"CFDataCreate"), provider: Mac.dlsym(all, c"CGDataProviderCreateWithCFData"), image: Mac.dlsym(all, c"CGImageCreate"),
+        free: Mac.dlsym(all, c"CFRelease"), push: Mac.dlsym(all, c"objc_autoreleasePoolPush"), pop: Mac.dlsym(all, c"objc_autoreleasePoolPop"),
+    }
+    w.m.space = Mac.none(Mac.dlsym(all, c"CGColorSpaceCreateDeviceRGB"))
+    let pool = Mac.none(w.m.images.push)
+    let strings = Mac.name(class, c"NSString")
+    let with_text = mac_sel(w.m, c"stringWithUTF8String:")
+    w.m.mode = w.m.tell(Mac.msg_s(w.m.say, strings, with_text, c"kCFRunLoopDefaultMode"), c"retain")
+    w.m.app = w.m.tell(Mac.name(class, c"NSApplication"), c"sharedApplication")
+    if w.m.app == 0 { return .Some("no desktop to open a window on") }
+    let _ = w.m.give(w.m.app, c"setActivationPolicy:", 0)
+    let _ = w.m.tell(w.m.app, c"finishLaunching")
+    let screen = w.m.tell(Mac.name(class, c"NSScreen"), c"mainScreen")
+    if screen == 0 { return .Some("no screen to open a window on") }
+    let area = Mac.msg_get_rect(w.m.say, screen, mac_sel(w.m, c"frame"))
+    let ww = minf((area.w * 0.75).to_f32(), 1440.0).to_f64()
+    let wh = minf((area.h * 0.75).to_f32(), 810.0).to_f64()
+    let blank = w.m.tell(Mac.name(class, c"NSWindow"), c"alloc")
+    w.m.wnd = Mac.msg_open(w.m.say, blank, mac_sel(w.m, c"initWithContentRect:styleMask:backing:defer:"), MacRect { x: (area.w - ww) * 0.5, y: (area.h - wh) * 0.5, w: ww, h: wh }, 15, 2, 0)
+    if w.m.wnd == 0 { return .Some("macOS refused the window") }
+    let _ = w.m.give(w.m.wnd, c"setReleasedWhenClosed:", 0)
+    let _ = title
+    let _ = w.m.give(w.m.wnd, c"setTitle:", Mac.msg_s(w.m.say, strings, with_text, c"SANGUINE"))
+    let _ = w.m.give(w.m.wnd, c"setAcceptsMouseMovedEvents:", 1)
+    // Its green button and F11 may take the whole screen.
+    let _ = w.m.give(w.m.wnd, c"setCollectionBehavior:", 128)
+    w.m.view = w.m.tell(w.m.wnd, c"contentView")
+    w.m.layer = w.m.tell(w.m.tell(Mac.name(class, c"CALayer"), c"layer"), c"retain")
+    let _ = w.m.give(w.m.layer, c"setOpaque:", 1)
+    let _ = w.m.give(w.m.layer, c"setMagnificationFilter:", Mac.msg_s(w.m.say, strings, with_text, c"nearest"))
+    let _ = w.m.give(w.m.view, c"setLayer:", w.m.layer)
+    let _ = w.m.give(w.m.view, c"setWantsLayer:", 1)
+    let _ = w.m.give(w.m.wnd, c"makeKeyAndOrderFront:", 0)
+    let _ = w.m.give(w.m.app, c"activateIgnoringOtherApps:", 1)
+    if w.full { let _ = w.m.give(w.m.wnd, c"toggleFullScreen:", 0) }
+    w.appkit_size()
+    let _ = Mac.one(w.m.images.pop, pool)
+    .None
+}
+
+priv fn Window.appkit_size(mut w: Window) needs { Mac } {
+    w.m.scale = Mac.msg_get_f(w.m.say, w.m.wnd, mac_sel(w.m, c"backingScaleFactor"))
+    let r = Mac.msg_get_rect(w.m.say, w.m.view, mac_sel(w.m, c"frame"))
+    w.m.high = r.h
+    w.w = std.num.max((r.w * w.m.scale).to_u64(), 1)
+    w.h = std.num.max((r.h * w.m.scale).to_u64(), 1)
+}
+
+priv fn appkit_act(code: u64) -> Act {
+    match code {
+        13 | 126 => .Up,
+        0 | 123 => .Left,
+        1 | 125 => .Down,
+        2 | 124 => .Right,
+        49 => .Fire,
+        14 => .Surge,
+        3 => .Storm,
+        46 => .Mute,
+        35 => .Pause,
+        36 | 76 => .Enter,
+        53 => .Escape,
+        18 => .One,
+        19 => .Two,
+        20 => .Three,
+        24 | 69 => .Bigger,
+        27 | 78 => .Smaller,
+        103 => .Full,
+        _ => .None,
+    }
+}
+
+/// Takes one event in. True when AppKit should have it too.
+priv fn Window.appkit_hear(mut w: Window, e: u64) -> bool needs { Mac } {
+    let kind = w.m.tell(e, c"type")
+    match kind {
+        10 | 11 => {
+            let code = w.m.tell(e, c"keyCode") & 0xffff
+            let command = (w.m.tell(e, c"modifierFlags") >> 20) & 1 == 1
+            // Command-Q and Command-W, as everywhere on a Mac.
+            if command && code is 12 | 13 {
+                w.gone = true
+                return false
+            }
+            w.key(appkit_act(code), kind == 10)
+            // AppKit would beep at a key nobody claims.
+            false
+        }
+        12 => {
+            let down = (w.m.tell(e, c"modifierFlags") >> 17) & 1 == 1
+            if down != w.m.shifted {
+                w.m.shifted = down
+                w.key(.Surge, down)
+            }
+            true
+        }
+        1 | 2 | 3 | 4 | 5 | 6 | 7 | 25 | 26 | 27 => {
+            let at = Mac.msg_get_point(w.m.say, e, mac_sel(w.m, c"locationInWindow"))
+            let inside = at.y <= w.m.high && at.y >= 0.0 && at.x >= 0.0
+            if inside || kind is 6 | 7 | 27 { w.news.push(.Move { x: (at.x * w.m.scale).to_f32(), y: ((w.m.high - at.y) * w.m.scale).to_f32() }) }
+            let which: u64 = if kind is 1 | 2 { 0 } else if kind is 3 | 4 { 2 } else { 1 }
+            if inside && kind is 1 | 3 | 25 { w.news.push(.Button { which, on: true }) }
+            if kind is 2 | 4 | 26 { w.news.push(.Button { which, on: false }) }
+            true
+        }
+        _ => true,
+    }
+}
+
+pub fn appkit_wait(mut w: Window, due: u64) needs { Mac } {
+    if !(std.os.target() is .MacOs) { return }
+    let pool = Mac.none(w.m.images.push)
+    let dates = Mac.name(Mac.dlsym(0xffff_ffff_ffff_fffe, c"objc_getClass"), c"NSDate")
+    let next = mac_sel(w.m, c"nextEventMatchingMask:untilDate:inMode:dequeue:")
+    loop {
+        let now = std.perf.now_ns()
+        let left = if now >= due { 0.0 } else { (due - now).to_f64() / 1000000000.0 }
+        let until = Mac.msg_f(w.m.say, dates, mac_sel(w.m, c"dateWithTimeIntervalSinceNow:"), left)
+        let e = Mac.msg_next(w.m.say, w.m.app, next, EVERY, until, w.m.mode, 1)
+        if e == 0 {
+            if std.perf.now_ns() >= due { break }
+            continue
+        }
+        if w.appkit_hear(e) { let _ = w.m.give(w.m.app, c"sendEvent:", e) }
+        if w.gone { break }
+    }
+    let seen = w.m.tell(w.m.wnd, c"isVisible") & 255 != 0
+    let folded = w.m.tell(w.m.wnd, c"isMiniaturized") & 255 != 0
+    let asleep = w.m.tell(w.m.app, c"isHidden") & 255 != 0
+    if !seen && !folded && !asleep { w.gone = true }
+    let focus = w.m.tell(w.m.wnd, c"isKeyWindow") & 255 != 0
+    if w.m.focus && !focus { w.lose() }
+    w.m.focus = focus
+    w.appkit_size()
+    let _ = Mac.one(w.m.images.pop, pool)
+}
+
+pub fn appkit_show(mut w: Window, px: [u32], wide_: u64, high: u64) needs { Mac } {
+    if !(std.os.target() is .MacOs) { return }
+    let i = w.m.images
+    let pool = Mac.none(i.push)
+    let data = Mac.data(i.data, 0, px, (wide_ * high * 4).to_i64())
+    let provider = Mac.one(i.provider, data)
+    // 32-bit words, first byte unused: 0xRRGGBB as the renderer writes it.
+    let image = Mac.image(i.image, wide_, high, 8, 32, wide_ * 4, w.m.space, 6 | (2 << 12), provider, 0, 0, 0)
+    let turns = Mac.name(Mac.dlsym(0xffff_ffff_ffff_fffe, c"objc_getClass"), c"CATransaction")
+    let _ = w.m.tell(turns, c"begin")
+    // Without this every frame would fade into the next.
+    let _ = w.m.give(turns, c"setDisableActions:", 1)
+    let _ = w.m.give(w.m.layer, c"setContents:", image)
+    let _ = w.m.tell(turns, c"commit")
+    let _ = w.m.tell(turns, c"flush")
+    for x in [image, provider, data] { if x != 0 { let _ = Mac.one(i.free, x) } }
+    let _ = Mac.one(i.pop, pool)
+}
+
+pub fn appkit_pointer(mut w: Window, seen: bool) needs { Mac } {
+    if !(std.os.target() is .MacOs) { return }
+    let cursors = Mac.name(Mac.dlsym(0xffff_ffff_ffff_fffe, c"objc_getClass"), c"NSCursor")
+    let _ = w.m.tell(cursors, if seen { c"unhide" } else { c"hide" })
+}
+
+pub fn appkit_full(mut w: Window) needs { Mac } {
+    if !(std.os.target() is .MacOs) { return }
+    let _ = w.m.give(w.m.wnd, c"toggleFullScreen:", 0)
+}
+
+pub fn appkit_close(mut w: Window) needs { Mac } {
+    if !(std.os.target() is .MacOs) || w.m.wnd == 0 { return }
+    let _ = w.m.tell(w.m.wnd, c"close")
+    w.m.wnd = 0
+}

@@ -1,0 +1,298 @@
+/// Blood on the glass between you and the game: the liquid logo, drips that run and stain,
+/// splatter when you are hurt, and a pool that sloshes. All of it can be pushed around.
+namespace sanguine
+
+@derive(Copy)
+pub struct Drop {
+    pub x: f32
+    pub y: f32
+    pub vx: f32
+    pub vy: f32
+    pub r: f32
+    pub hx: f32
+    pub hy: f32
+    pub bound: bool
+    /// Sits on the lower edge of a letter, where drips form.
+    pub tip: bool
+    pub grow: f32
+}
+
+pub struct Glass {
+    pub w: u64
+    pub h: u64
+    /// Sample size relative to a 200-sample-tall screen.
+    pub unit: f32
+    pub drops: Vec<Drop>
+    pub stain: Vec<f32>
+    /// The pool: how far each column stands from level, and how fast it moves.
+    pub lift: Vec<f32>
+    pub push: Vec<f32>
+    pub level: f32
+    pub goal: f32
+    pub mx: f32
+    pub my: f32
+    pub mvx: f32
+    pub mvy: f32
+    pub logo: bool
+    /// Seconds of rinsing left after the logo falls, so it never hides the start of a run.
+    pub rinse: f32
+    pub rng: std.rand.Rng
+}
+
+pub fn Glass.new(w: u64, h: u64) -> Glass {
+    Glass {
+        w, h, unit: h.to_f32() / 200.0, drops: [], stain: Vec.filled(w * h, 0.0), lift: Vec.filled(w, 0.0), push: Vec.filled(w, 0.0),
+        level: 0.0, goal: 0.0, mx: -999.0, my: -999.0, mvx: 0.0, mvy: 0.0, logo: false, rinse: 0.0, rng: std.rand.seeded(5),
+    }
+}
+
+/// Whether the 5x7 letter `ch` has ink at column `x`, row `y`.
+@inline
+pub fn font_bit(ch: u8, x: u64, y: u64) -> bool {
+    if ch < 32 || ch > 90 || x > 4 || y > 6 { return false }
+    (FONT[(ch - 32).to_u64() * 5 + x] >> y.to_u8()) & 1 == 1
+}
+
+/// Pours the word into place. Each droplet remembers where in the letters it belongs.
+pub fn Glass.pour(mut g: Glass, word: str, cx: f32, top: f32, wide: f32, tall: f32) {
+    g.logo = true
+    g.drops.clear()
+    let n = word.len()
+    let cell = wide / (n * 6 - 1).to_f32()
+    let row_h = tall / 7.0
+    let gap = maxf(1.55 * g.unit.sqrt() * 1.25, 1.7)
+    let nx = (wide / gap).to_u64()
+    let ny = (tall / gap).to_u64()
+    for j in 0..ny {
+        for i in 0..nx {
+            let x = i.to_f32() * gap
+            let y = j.to_f32() * gap
+            let gx = (x / cell).to_u64()
+            let gy = (y / row_h).to_u64()
+            let k = gx / 6
+            if k < n && font_bit(word.byte(k), gx % 6, gy) {
+                let hx = cx - wide * 0.5 + x
+                let hy = top + y
+                let sx = hx + g.rng.range_f32(-60.0, 60.0) * g.unit
+                let sy = hy - g.rng.range_f32(90.0, 260.0) * g.unit
+                let below = !font_bit(word.byte(k), gx % 6, gy + 1) && (y / row_h).fract() > 0.62
+                let r = gap * g.rng.range_f32(0.95, 1.2)
+                g.drops.push(Drop { x: sx, y: sy, vx: 0.0, vy: 0.0, r, hx, hy, bound: true, tip: below, grow: 1.0 })
+            }
+        }
+    }
+}
+
+/// Lets go of the logo: it falls.
+pub fn Glass.release(mut g: Glass) {
+    g.logo = false
+    g.rinse = 2.5
+    for d in mut g.drops {
+        if d.bound {
+            d.bound = false
+            d.vx += (d.x - g.w.to_f32() * 0.5) * 0.35
+            d.vy += 60.0 * g.unit + (d.y * 7.3).sin() * 40.0
+        }
+    }
+}
+
+/// Throws blood at the glass.
+pub fn Glass.splat(mut g: Glass, force: f32) {
+    let n = 2 + (force * 5.0).to_u64()
+    let w = g.w.to_f32()
+    let h = g.h.to_f32()
+    for _ in 0..n {
+        if g.drops.len() > 2600 { return }
+        // Mostly around the edges, so you can still see to fight.
+        let a = g.rng.unit_f32() * TAU
+        let k = g.rng.range_f32(0.55, 1.05)
+        let x = w * 0.5 + a.cos() * w * 0.5 * k
+        let y = h * 0.5 + a.sin() * h * 0.5 * k
+        let r = g.rng.range_f32(1.8, 5.5) * g.unit * (0.7 + force * 0.3)
+        g.drops.push(Drop { x, y, vx: 0.0, vy: 0.0, r, hx: x, hy: y, bound: false, tip: false, grow: 1.0 })
+        for _ in 0u64..5 {
+            let b = g.rng.unit_f32() * TAU
+            let far = r * g.rng.range_f32(1.6, 4.5)
+            let q = r * g.rng.range_f32(0.18, 0.42)
+            g.stamp(x + b.cos() * far, y + b.sin() * far, q + 0.7, 0.9)
+        }
+    }
+}
+
+priv fn Glass.stamp(mut g: Glass, x: f32, y: f32, r: f32, k: f32) {
+    let x0 = clampf(x - r, 0.0, g.w.to_f32()).to_u64()
+    let x1 = clampf(x + r + 1.0, 0.0, g.w.to_f32()).to_u64()
+    let y0 = clampf(y - r, 0.0, g.h.to_f32()).to_u64()
+    let y1 = clampf(y + r + 1.0, 0.0, g.h.to_f32()).to_u64()
+    for j in y0..y1 {
+        for i in x0..x1 {
+            let dx = i.to_f32() + 0.5 - x
+            let dy = j.to_f32() + 0.5 - y
+            if dx * dx + dy * dy < r * r {
+                let at = j * g.w + i
+                g.stain[at] = maxf(g.stain[at], k)
+            }
+        }
+    }
+}
+
+pub fn Glass.mouse(mut g: Glass, x: f32, y: f32, dt: f32) {
+    if g.mx > -900.0 {
+        g.mvx = ease(g.mvx, (x - g.mx) / maxf(dt, 0.001), 18.0, dt)
+        g.mvy = ease(g.mvy, (y - g.my) / maxf(dt, 0.001), 18.0, dt)
+    }
+    g.mx = x
+    g.my = y
+}
+
+/// A click: everything near is flung outward.
+pub fn Glass.poke(mut g: Glass, x: f32, y: f32, force: f32) {
+    let reach = 34.0 * g.unit
+    for d in mut g.drops {
+        let dx = d.x - x
+        let dy = d.y - y
+        let q = (dx * dx + dy * dy).sqrt() + 0.5
+        if q < reach {
+            let k = (1.0 - q / reach) * force * g.unit
+            d.vx += dx / q * k
+            d.vy += dy / q * k
+        }
+    }
+    let i = clampf(x, 0.0, g.w.to_f32() - 1.0).to_u64()
+    if y > g.surface(i) - 20.0 { g.push[i] = g.push[i] - force * 1.4 }
+}
+
+pub fn Glass.surface(g: Glass, i: u64) -> f32 { g.h.to_f32() * (1.0 - g.level) + g.lift[i] }
+
+pub fn Glass.step(mut g: Glass, dt: f32) {
+    let w = g.w.to_f32()
+    let h = g.h.to_f32()
+    g.rinse = maxf(0.0, g.rinse - dt)
+    let fade = (-dt * (if g.rinse > 0.0 { 5.0 } else if g.logo { 0.55 } else { 0.42 })).exp()
+    for v in mut g.stain { v *= fade }
+    g.level = ease(g.level, g.goal, 1.6, dt)
+
+    let near = 15.0 * g.unit
+    let quick = (g.mvx * g.mvx + g.mvy * g.mvy).sqrt()
+    let sum: f32 = 0.0
+    for i in 0..g.w { sum += g.lift[i] }
+    let mean = sum / w
+    for idx in 0..g.drops.len() {
+        let d = g.drops[idx]
+        if d.bound {
+            d.grow = minf(1.0, d.grow + dt * 0.7)
+            d.vx += ((d.hx - d.x) * 46.0 - d.vx * 5.5) * dt
+            d.vy += ((d.hy - d.y) * 46.0 - d.vy * 5.5) * dt
+            let dx = d.x - g.mx
+            let dy = d.y - g.my
+            let q = (dx * dx + dy * dy).sqrt() + 0.5
+            if q < near {
+                let k = (1.0 - q / near) * (900.0 * g.unit + quick * 1.5)
+                d.vx += (dx / q * k + g.mvx * 3.0) * dt
+                d.vy += (dy / q * k + g.mvy * 3.0) * dt
+            }
+            if d.tip && d.grow >= 1.0 && g.rng.unit_f32() < dt * 0.035 {
+                // A drip lets go, and the letter wells up behind it.
+                let fall = d
+                fall.bound = false
+                fall.r = d.r * g.rng.range_f32(1.0, 1.5)
+                fall.vy = 2.0
+                fall.vx = 0.0
+                d.grow = 0.0
+                g.drops[idx] = d
+                g.drops.push(fall)
+                continue
+            }
+        } else {
+            // Heavy drops run, small ones cling; none run straight.
+            let cling = clampf((d.r - 1.0 * g.unit) / (3.0 * g.unit), 0.10, 1.6)
+            let run = 46.0 * g.unit * cling * (0.65 + 0.35 * (d.y * 0.11 / g.unit + d.hx).sin())
+            d.vy = if g.rinse > 0.0 { d.vy + 520.0 * g.unit * dt } else { ease(d.vy, run, 2.6, dt) }
+            d.vx = ease(d.vx, (d.y * 0.07 / g.unit + d.hx * 3.0).sin() * 3.0 * g.unit, 2.6, dt)
+            d.r -= dt * (if g.rinse > 0.0 { 0.9 } else { 0.16 }) * g.unit
+            g.stamp(d.x, d.y, maxf(d.r * 0.62, 0.75), 0.66)
+        }
+        d.x += d.vx * dt
+        d.y += d.vy * dt
+        let i = clampf(d.x, 0.0, w - 1.0).to_u64()
+        if !d.bound && g.level > 0.01 && d.y > g.surface(i) {
+            g.push[i] = g.push[i] + d.vy * 0.5 * d.r / g.unit
+            d.r = 0.0
+        }
+        if d.y > h + 8.0 { d.r = 0.0 }
+        g.drops[idx] = d
+    }
+    g.drops.retain { d => d.bound || d.r > 0.35 }
+
+    if g.level > 0.005 || g.goal > 0.0 {
+        let mi = clampf(g.mx, 0.0, w - 1.0).to_u64()
+        if (g.my - g.surface(mi)).abs() < 14.0 * g.unit {
+            for k in 0u64..9 {
+                let i = std.num.min(mi + k, g.w - 1)
+                g.push[i] = g.push[i] + clampf(g.mvy * 0.9 + g.mvx.abs() * 0.12, -260.0, 260.0) * dt * 9.0
+            }
+        }
+        // Two passes of the wave equation keep it lively and stable.
+        for _ in 0u64..2 {
+            let step = minf(dt, 0.02) * 0.5
+            for i in 0..g.w {
+                let l = g.lift[if i == 0 { 0 } else { i - 1 }]
+                let r = g.lift[std.num.min(i + 1, g.w - 1)]
+                let c = g.lift[i]
+                g.push[i] = (g.push[i] + ((l + r - c * 2.0) * 1500.0 - (c - mean) * 5.0 - mean * 40.0) * step) * (1.0 - step * 0.9)
+            }
+            for i in 0..g.w { g.lift[i] = clampf(g.lift[i] + g.push[i] * step, -40.0 * g.unit, 40.0 * g.unit) }
+        }
+    }
+}
+
+/// Writes how thick the blood is at each sample. The renderer shades it as liquid.
+pub fn Glass.paint(g: Glass, mut out: Vec<f32>) {
+    if out.len() != g.stain.len() { return }
+    for i in 0..out.len() { out[i] = g.stain[i] }
+    let w = g.w.to_f32()
+    let h = g.h.to_f32()
+    for d in g.drops {
+        let r = d.r * (if d.bound { 2.05 * (0.3 + 0.7 * d.grow) } else { 1.7 })
+        let x0 = clampf(d.x - r, 0.0, w).to_u64()
+        let x1 = clampf(d.x + r + 1.0, 0.0, w).to_u64()
+        let y0 = clampf(d.y - r, 0.0, h).to_u64()
+        let y1 = clampf(d.y + r + 1.0, 0.0, h).to_u64()
+        let ir = 1.0 / (r * r)
+        for j in y0..y1 {
+            for i in x0..x1 {
+                let dx = i.to_f32() + 0.5 - d.x
+                let dy = j.to_f32() + 0.5 - d.y
+                let k = 1.0 - (dx * dx + dy * dy) * ir
+                if k > 0.0 {
+                    let at = j * g.w + i
+                    out[at] = minf(out[at] + k * k * 0.75, 2.0)
+                }
+            }
+        }
+    }
+    if g.level > 0.005 {
+        for i in 0..g.w {
+            let top = maxf(g.surface(i), 0.0)
+            for j in top.to_u64()..g.h {
+                let deep = (j.to_f32() + 1.0 - top) / (12.0 * g.unit)
+                out[j * g.w + i] = 0.62 + minf(deep, 1.0) * 1.1
+            }
+        }
+    }
+}
+
+/// The classic 5x7 letterforms, five columns each, from space to Z.
+pub const FONT: [u8; 295] = [
+    0, 0, 0, 0, 0, 0, 0, 95, 0, 0, 0, 7, 0, 7, 0, 20, 127, 20, 127, 20, 36, 42, 127, 42, 18, 35, 19, 8, 100, 98,
+    54, 73, 86, 32, 80, 0, 8, 7, 3, 0, 0, 28, 34, 65, 0, 0, 65, 34, 28, 0, 42, 28, 127, 28, 42, 8, 8, 62, 8, 8,
+    0, 64, 48, 16, 0, 8, 8, 8, 8, 8, 0, 0, 96, 96, 0, 32, 16, 8, 4, 2,
+    62, 65, 65, 65, 62, 0, 66, 127, 64, 0, 114, 73, 73, 73, 70, 33, 65, 73, 77, 51, 24, 20, 18, 127, 16,
+    39, 69, 69, 69, 57, 60, 74, 73, 73, 49, 65, 33, 17, 9, 7, 54, 73, 73, 73, 54, 70, 73, 73, 41, 30,
+    0, 0, 20, 0, 0, 0, 64, 52, 0, 0, 0, 8, 20, 34, 65, 20, 20, 20, 20, 20, 0, 65, 34, 20, 8, 2, 1, 89, 9, 6, 62, 65, 93, 89, 78,
+    124, 18, 17, 18, 124, 127, 73, 73, 73, 54, 62, 65, 65, 65, 34, 127, 65, 65, 65, 62, 127, 73, 73, 73, 65,
+    127, 9, 9, 9, 1, 62, 65, 65, 81, 115, 127, 8, 8, 8, 127, 0, 65, 127, 65, 0, 32, 64, 65, 63, 1,
+    127, 8, 20, 34, 65, 127, 64, 64, 64, 64, 127, 2, 28, 2, 127, 127, 4, 8, 16, 127, 62, 65, 65, 65, 62,
+    127, 9, 9, 9, 6, 62, 65, 81, 33, 94, 127, 9, 25, 41, 70, 38, 73, 73, 73, 50, 3, 1, 127, 1, 3,
+    63, 64, 64, 64, 63, 31, 32, 64, 32, 31, 63, 64, 56, 64, 63, 99, 20, 8, 20, 99, 3, 4, 120, 4, 3, 97, 89, 73, 77, 67,
+]

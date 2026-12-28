@@ -1,0 +1,238 @@
+/// Headless frames for looking at the game without a window.
+/// `blood run --release sanguine.lab.main -- OUT_DIR COLS ROWS`
+namespace sanguine.lab
+
+/// Writes a frame as a PPM picture.
+pub fn dump(s: sanguine.Screen, path: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let out = std.bytes.Bytes.with_capacity(s.w * s.h * 3 + 32)
+    out.push_str("P6 ${s.w} ${s.h} 255\n")
+    for p in s.px { out.push_u24_be(p) }
+    std.sys.Fs.write(path, out.into_vec())?
+}
+
+/// A player made of rules: good enough to finish, bad enough to be honest about difficulty.
+/// `skill` 0..1 is how often it finds the beat and how quickly it reacts.
+pub struct Bot { pub rng: std.rand.Rng, pub skill: f32, pub ax: f32, pub ay: f32, pub think: f32, pub gx: f32, pub gy: f32, pub shot_beat: u64 }
+
+pub fn Bot.new(seed: u64, skill: f32) -> Bot { Bot { rng: std.rand.seeded(seed), skill, ax: 0.0, ay: 0.0, think: 0.0, gx: 0.0, gy: 0.0, shot_beat: 0 } }
+
+pub fn Bot.play(mut b: Bot, g: sanguine.Game, dt: f32) -> sanguine.Input {
+    let room = sanguine.room_at(g.s) - 1.35
+    b.think -= dt
+    let surge = false
+    if b.think <= 0.0 {
+        b.think = 0.05 + 0.25 * (1.0 - b.skill)
+        let cam = g.camera()
+        let best: f32 = 1000.0
+        for e in g.ents {
+            let d = e.s - g.s
+            if d < -1.0 || e.kind is .Bolt || e.wait > 0.0 || e.rear || g.apart(e) { continue }
+            let du = e.off() - g.off()
+            let dv = e.v - g.v
+            let off = (du * du + dv * dv).sqrt()
+            let want: f32 = 1000.0
+            let gx = e.u * 0.72 / room
+            let gy = e.v * 0.72 / room
+            if e.kind is .Red | .Platelet && d < 26.0 { want = d + off * 1.5 + (if g.life > 88.0 { 14.0 } else { 0.0 }) }
+            if e.kind is .Gate && d < 24.0 && e.open < 0.5 { want = -50.0 + d }
+            if e.kind is .Boss { want = 60.0 }
+            if e.kind is .Sickle | .Virion | .Blast | .Wound {
+                if d < 7.0 && off < e.r + 2.2 {
+                    // Too close: get out of the way.
+                    want = -100.0 + d
+                    let k = 1.0 / (off + 0.1)
+                    gx = (g.u - du * k * 4.0) * 0.72 / room
+                    gy = (g.v - dv * k * 4.0) * 0.72 / room
+                    if off < e.r + 0.4 && d < 4.0 && b.rng.unit_f32() < b.skill { surge = true }
+                } else if d > 9.0 && d < 60.0 {
+                    let q = e.world().sub(cam.at)
+                    let z = q.dot(cam.fwd)
+                    gx = q.dot(cam.right) / (z * cam.zoom)
+                    gy = q.dot(cam.up) / (z * cam.zoom)
+                    want = 10.0 + d * 0.5
+                }
+            }
+            if want < best {
+                best = want
+                b.gx = gx
+                b.gy = gy
+            }
+        }
+    }
+    // Takes the branch it needs.
+    if g.side == 0.0 && sanguine.next_fork(g.s) is .Some(from) && from + 20.0 - g.s < 26.0 { b.gx = (if g.life < 75.0 { g.rich } else { -g.rich }) * 0.4 }
+    let wob = (1.0 - b.skill) * 0.34
+    b.ax = sanguine.ease(b.ax, b.gx + (g.time * 2.3).sin() * wob, 6.0 + 9.0 * b.skill, dt)
+    b.ay = sanguine.ease(b.ay, b.gy + (g.time * 1.9).cos() * wob, 6.0 + 9.0 * b.skill, dt)
+    let hit = false
+    if g.lock != 0 && b.shot_beat != g.beats && g.off_beat() < 0.05 && g.beat < 0.5 {
+        b.shot_beat = g.beats
+        hit = b.rng.unit_f32() < 0.25 + 0.7 * b.skill
+    }
+    sanguine.Input {
+        ax: b.ax, ay: b.ay, fire: g.lock != 0 && !hit, fire_hit: hit, surge_hit: surge,
+        storm_hit: g.storm >= 1.0 && (g.lock != 0), choose: 0,
+    }
+}
+
+const STEP: f32 = 0.0083333
+
+/// Plays a whole run without drawing it.
+pub fn simulate(seed: u64, level: u64, skill: f32) -> sanguine.Game {
+    let g = sanguine.Game.new(seed)
+    g.begin(level)
+    let b = Bot.new(seed + 99, skill)
+    for _ in 0u64..90000 {
+        if g.phase == .Mutate && g.phase_t > 0.5 { g.take_gene(b.rng.below(3)) }
+        if g.phase is .Dead | .Won { break }
+        let i = b.play(g, STEP)
+        g.step(i, STEP)
+        g.sounds.clear()
+    }
+    g
+}
+
+test "the same seed plays the same run" {
+    let a = simulate(4, 1, 0.8)
+    let b = simulate(4, 1, 0.8)
+    assert a.score == b.score && a.beats == b.beats
+}
+
+/// `balance [RUNS]`: how far players of three skills get at each difficulty.
+pub fn balance(runs: u64) needs { std.sys.Stdio, std.tasks.Tasks } fails { std.sys.IoError } {
+    for level in 0u64..3 {
+        for k in 0u64..3 {
+            let skill: f32 = if k == 0 { 0.25 } else if k == 1 { 0.6 } else { 0.95 }
+            let seeds: Vec<u64> = [i + 1 for i in 0..runs]
+            let done: Vec<(bool, f32, f32, u64, str, u64)> = std.tasks.par_map_dynamic(seeds, 1) { s =>
+                let g = simulate(s, level, skill)
+                (g.phase == .Won, g.progress(), g.time, g.score, g.cause.clone(), g.hits)
+            }
+            let wins: u64 = 0
+            let far: f32 = 0.0
+            let time: f32 = 0.0
+            let score: u64 = 0
+            let why = ""
+            let hits: u64 = 0
+            for d in done {
+                if d.0 { wins += 1 } else if why.len() < 90 { why.push("${(d.1 * 100.0).to_u64()}% ${d.4}; ") }
+                far += d.1
+                time += d.2
+                score += d.3
+                hits += d.5
+            }
+            let n = runs.to_f32()
+            std.sys.Stdio.write_out("${sanguine.level_name(level)} skill ${(skill * 100.0).to_u64()}: wins $wins/$runs, reach ${(far / n * 100.0).to_u64()}%, ${(time / n).to_u64()}s, score ${score / runs}, hits ${hits / runs}  | $why\n")?
+        }
+    }
+}
+
+/// `pace`: how much of each vessel has an enemy in sight, and how large each is when it first shows,
+/// in characters across on a 384 x 98 screen.
+pub fn pace(level: u64) needs { std.sys.Stdio } fails { std.sys.IoError } {
+    let steps: [u64; 6] = [0; 6]
+    let busy: [u64; 6] = [0; 6]
+    let size: [f32; 6] = [0.0; 6]
+    let far: [f32; 6] = [0.0; 6]
+    let shown: [u64; 6] = [0; 6]
+    let crowd: [u64; 6] = [0; 6]
+    for seed in 1u64..9 {
+        let g = sanguine.Game.new(seed)
+        g.begin(level)
+        let b = Bot.new(seed + 99, 0.4)
+        let met: Vec<u32> = []
+        for n in 0u64..90000 {
+            if g.phase == .Mutate && g.phase_t > 0.5 { g.take_gene(b.rng.below(3)) }
+            if g.phase is .Dead | .Won { break }
+            let i = b.play(g, STEP)
+            g.step(i, STEP)
+            g.sounds.clear()
+            if n % 6 != 0 || g.phase != .Play { continue }
+            let cam = g.camera()
+            let seen: u64 = 0
+            for e in g.ents {
+                if e.wait > 0.0 || e.rear || !(e.kind is .Sickle | .Virion | .Blast | .Boss) || e.s < g.s || g.apart(e) || !g.sees(cam.at, e) { continue }
+                seen += 1
+                let known = false
+                for m in met { if m == e.mark { known = true } }
+                if !known {
+                    met.push(e.mark)
+                    let c = cam.project(e.world(), 768.0, 392.0)
+                    shown[g.zone] = shown[g.zone] + 1
+                    far[g.zone] = far[g.zone] + e.s - g.s
+                    size[g.zone] = size[g.zone] + 196.0 / (cam.zoom * c.z) * e.r * (1.0 + 1.25 * sanguine.smooth(14.0, 46.0, e.s - g.s))
+                }
+            }
+            steps[g.zone] = steps[g.zone] + 1
+            if seen > 0 { busy[g.zone] = busy[g.zone] + 1 }
+            if seen > crowd[g.zone] { crowd[g.zone] = seen }
+        }
+    }
+    for z in 0u64..6 {
+        let n = std.num.max(shown[z], 1).to_f32()
+        std.sys.Stdio.write_out("${sanguine.zone_name(z)}: enemy in sight ${busy[z] * 100 / std.num.max(steps[z], 1)}%, ${shown[z] / 8} a run, first seen ${(far[z] / n).round().to_u64()} away, ${(size[z] / n).round().to_u64()} characters wide, at most ${crowd[z]} at once\n")?
+    }
+}
+
+/// `film OUT COLS ROWS LEVEL SEED T1 T2 ..`: plays with the bot and saves frames at those seconds.
+pub fn main() -> u8 fails { std.sys.IoError, std.Malformed, std.Overflow } {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let args = std.os.args()
+        if args.len() > 0 && args[0] == "balance" {
+            balance(if args.len() > 1 { std.num.parse_u64(args[1])? } else { 24 })?
+            return 0
+        }
+        if args.len() > 1 && args[0] == "pace" {
+            pace(std.num.parse_u64(args[1])?)?
+            return 0
+        }
+        if args.len() < 7 {
+            std.sys.Stdio.eprintln("lab balance [RUNS] | pace LEVEL | film OUT COLS ROWS LEVEL SEED SKILL% T..")
+            return 2
+        }
+        let dir = args[1].clone()
+        let cols = std.num.parse_u64(args[2])?
+        let rows = std.num.parse_u64(args[3])?
+        let level = std.num.parse_u64(args[4])?
+        let seed = std.num.parse_u64(args[5])?
+        let r = sanguine.Renderer.new(cols, rows)
+        // Characters the size a full screen of this many would give them.
+        let cw = std.num.max(1920 / cols, 3)
+        let screen = sanguine.Screen.new()
+        screen.fit(cols * cw, rows * cw * 2, cw)
+        let glass = sanguine.Glass.new(cols * 2, rows * 4)
+        let slices: Vec<sanguine.Slice> = []
+        let g = sanguine.Game.new(seed)
+        let bot = Bot.new(seed + 99, (std.num.parse_u64(args[6])?).to_f32() * 0.01)
+        let titled = level > 2
+        if titled { sanguine.set_title(mut glass) } else { g.begin(level) }
+        let at: u64 = 7
+        let t: f32 = 0.0
+        let held: f32 = 0.0
+        while at < args.len() && t < 900.0 {
+            let due = (std.num.parse_u64(args[at])?).to_f32() * 0.1
+            if g.phase == .Mutate { held += STEP } else { held = 0.0 }
+            if held > 1.6 { g.take_gene(1) }
+            let i = bot.play(g, STEP)
+            g.step(i, STEP)
+            g.sounds.clear()
+            if g.splat > 0.0 {
+                glass.splat(g.splat)
+                g.splat = 0.0
+            }
+            if g.phase is .Dead | .Dying { glass.goal = 0.30 }
+            if titled { glass.mouse((cols.to_f32()) * (1.0 + 0.6 * (t * 1.3).sin()), rows.to_f32() * 1.2, STEP) }
+            glass.step(STEP)
+            t += STEP
+            if t >= due {
+                sanguine.compose(mut r, g, glass, mut slices, 1234, if g.phase == .Mutate { 1 } else { 0 })
+                screen.paint(r)
+                let name = sanguine.pad_num(std.num.parse_u64(args[at])?, 5)
+                dump(screen, "$dir/f$name.ppm")?
+                std.sys.Stdio.write_out("$name ${g.phase} zone ${g.zone} life ${g.life.to_u64()} score ${g.score} ents ${g.ents.len()}\n")?
+                at += 1
+            }
+        }
+        0
+    }
+}

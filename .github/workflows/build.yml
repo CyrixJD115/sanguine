@@ -1,0 +1,161 @@
+# Checks, tests and builds the game on each system, then plays it there for some seconds and keeps
+# a picture. A version tag also publishes the builds.
+name: build
+on:
+  push:
+    branches: [main]
+    tags: ["v*"]
+    paths-ignore: ["**.md", "docs/**"]
+  workflow_dispatch:
+permissions:
+  contents: read
+concurrency:
+  group: build-${{ github.ref }}
+  cancel-in-progress: true
+env:
+  BLOOD_VERSION: "0.0.25"
+  # Runs on processors without AVX2 too, and just as fast.
+  BLOOD_CPU: generic
+
+jobs:
+  linux:
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - { arch: x64, runner: ubuntu-24.04, target: x86_64-unknown-linux-musl }
+          - { arch: arm64, runner: ubuntu-24.04-arm, target: aarch64-unknown-linux-musl }
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install Blood
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -yqq --no-install-recommends clang-18 lld-18 musl-dev musl-tools xvfb imagemagick x11-apps
+          echo /usr/lib/llvm-18/bin >> "$GITHUB_PATH"
+          echo "$HOME/.blood/bin" >> "$GITHUB_PATH"
+          curl -fsSLO https://github.com/anomalyco/blood/raw/v$BLOOD_VERSION/tools/install/install.sh
+          sh install.sh --version $BLOOD_VERSION && rm install.sh
+      - run: blood check
+      - run: blood test
+      - name: Build
+        run: |
+          mkdir out shots
+          # One file for every Linux: nothing in it depends on the system's own libraries.
+          blood build sanguine.main --release --target ${{ matrix.target }} -o out/sanguine-linux-${{ matrix.arch }}
+          file out/*
+      - name: Play
+        run: |
+          Xvfb :9 -screen 0 1280x720x24 & export DISPLAY=:9; sleep 2
+          ./out/sanguine-linux-${{ matrix.arch }} --mute --trial=14 & P=$!
+          sleep 3;  xwd -root -silent | convert xwd:- shots/linux-${{ matrix.arch }}-title.png
+          sleep 7; xwd -root -silent | convert xwd:- shots/linux-${{ matrix.arch }}-play.png
+          wait $P
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with: { name: "linux-${{ matrix.arch }}", path: out }
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with: { name: "shots-linux-${{ matrix.arch }}", path: shots }
+
+  macos:
+    runs-on: macos-15
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install Blood
+        run: |
+          echo "$HOME/.blood/bin" >> "$GITHUB_PATH"
+          curl -fsSLO https://github.com/anomalyco/blood/raw/v$BLOOD_VERSION/tools/install/install.sh
+          sh install.sh --version $BLOOD_VERSION && rm install.sh
+      - run: blood check
+      - run: blood test
+      - name: Build
+        run: |
+          mkdir -p out shots Sanguine.app/Contents/MacOS
+          blood build sanguine.main --release -o Sanguine.app/Contents/MacOS/sanguine
+          cat > Sanguine.app/Contents/Info.plist <<'P'
+          <?xml version="1.0" encoding="UTF-8"?>
+          <plist version="1.0"><dict>
+          <key>CFBundleExecutable</key><string>sanguine</string>
+          <key>CFBundleIdentifier</key><string>blood.sanguine</string>
+          <key>CFBundleName</key><string>Sanguine</string>
+          <key>CFBundlePackageType</key><string>APPL</string>
+          <key>CFBundleShortVersionString</key><string>0.2.0</string>
+          <key>NSHighResolutionCapable</key><true/>
+          </dict></plist>
+          P
+          codesign --force --sign - Sanguine.app
+          ditto -c -k --keepParent Sanguine.app out/sanguine-macos-arm64.zip
+      - name: Play
+        run: |
+          for how in --window ""; do
+            ./Sanguine.app/Contents/MacOS/sanguine --trial=14 $how & P=$!
+            sleep 3; screencapture -x shots/macos$how-title.png || true
+            sleep 7; screencapture -x shots/macos$how-play.png || true
+            wait $P
+          done
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with: { name: macos-arm64, path: out }
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with: { name: shots-macos, path: shots }
+
+  windows:
+    runs-on: windows-2025
+    timeout-minutes: 25
+    defaults: { run: { shell: pwsh } }
+    steps:
+      - uses: actions/checkout@v4
+      - uses: ilammy/msvc-dev-cmd@v1
+      - name: Install Blood
+        run: |
+          Invoke-WebRequest "https://raw.githubusercontent.com/anomalyco/blood/v$env:BLOOD_VERSION/tools/install/install.ps1" -OutFile $env:RUNNER_TEMP\install.ps1
+          pwsh -File $env:RUNNER_TEMP\install.ps1 -Version $env:BLOOD_VERSION
+          Get-ChildItem -Recurse -Depth 4 "$env:LOCALAPPDATA\Programs\Blood" -Filter blood.exe | ForEach-Object { $_.DirectoryName } | Select-Object -First 1 | Out-File -Append $env:GITHUB_PATH
+          "C:\Program Files\LLVM\bin" | Out-File -Append $env:GITHUB_PATH
+      - run: blood check
+      - run: blood test
+      - name: Build
+        run: |
+          mkdir out, shots | Out-Null
+          blood build sanguine.main --release -o out\sanguine-windows-x64.exe
+      - name: Play
+        run: |
+          Add-Type -AssemblyName System.Windows.Forms, System.Drawing
+          function Shot($name) {
+            $b = [System.Windows.Forms.Screen]::PrimaryScreen.Bounds
+            $m = New-Object System.Drawing.Bitmap $b.Width, $b.Height
+            [System.Drawing.Graphics]::FromImage($m).CopyFromScreen($b.Location, [System.Drawing.Point]::Empty, $b.Size)
+            $m.Save("$pwd\shots\$name.png")
+          }
+          foreach ($how in "", "--window") {
+            $p = Start-Process out\sanguine-windows-x64.exe -ArgumentList "--trial=14 $how" -PassThru -RedirectStandardError log.txt
+            $null = $p.Handle
+            Start-Sleep 3; Shot "windows$how-title"
+            Start-Sleep 7; Shot "windows$how-play"
+            if (-not $p.WaitForExit(20000)) { $p.Kill(); throw "it did not end" }
+            Get-Content log.txt
+            if ($p.ExitCode -ne 0) { throw "it ended with $($p.ExitCode)" }
+          }
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with: { name: windows-x64, path: out }
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with: { name: shots-windows, path: shots }
+
+  release:
+    if: startsWith(github.ref, 'refs/tags/v')
+    needs: [linux, macos, windows]
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@v4
+        with: { path: all, pattern: "*64" }
+      - run: gh release create "$GITHUB_REF_NAME" --repo "$GITHUB_REPOSITORY" --title "SANGUINE $GITHUB_REF_NAME" --generate-notes $(find all -type f)
+        env:
+          GH_TOKEN: ${{ github.token }}

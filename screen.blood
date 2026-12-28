@@ -1,0 +1,148 @@
+/// Characters to pixels: what a terminal would do, done here, so the game looks the same everywhere.
+/// Every shape is inked once at the size in use; a frame is then only blending, spread over all cores.
+namespace sanguine
+
+/// Marks a cell as one ninth of a large character: `TALL | piece << 8 | character`.
+pub const TALL: u32 = 0x0100_0000
+/// The blocks, frames and arrows the game draws with besides letters.
+priv const SHAPES: [u32; 17] = [0x2588, 0x2580, 0x2584, 0x258c, 0x2590, 0x2591, 0x2500, 0x2502, 0x256d, 0x256e, 0x256f, 0x2570, 0x25b2, 0x25bc, 0x25c0, 0x25b6, 0x203e]
+
+pub struct Screen {
+    /// One character, in pixels. Always twice as high as wide, the shape the picture is sampled in.
+    pub cw: u64
+    pub ch: u64
+    /// Ink of every small character, then every shape, then every large character.
+    inks: Vec<u8>
+    pub w: u64
+    pub h: u64
+    /// The finished frame, 0xRRGGBB to a pixel.
+    pub px: Vec<u32>
+}
+
+pub fn Screen.new() -> Screen { Screen { cw: 0, ch: 0, inks: [], w: 0, h: 0, px: [] } }
+
+/// How dark one pixel of a shape is, with `x` and `y` its centre in 0..1.
+priv fn shape_ink(code: u32, x: f32, y: f32, w: f32, h: f32) -> f32 {
+    // Distances in pixels, so lines are as thick as the letters beside them.
+    let line = maxf(w * 0.115 + 0.35, 1.0) * 0.5
+    match code {
+        0x2588 => 1.0,
+        0x2580 => sat((0.5 - y) * h + 0.5),
+        0x2584 => sat((y - 0.5) * h + 0.5),
+        0x258c => sat((0.5 - x) * w + 0.5),
+        0x2590 => sat((x - 0.5) * w + 0.5),
+        0x2591 => 0.25,
+        0x2500 => sat(line + 0.5 - (y - 0.5).abs() * h),
+        0x203e => sat(line + 0.5 - (y - 0.16).abs() * h),
+        0x2502 => sat(line + 0.5 - (x - 0.5).abs() * w),
+        0x256d | 0x256e | 0x256f | 0x2570 => {
+            // A quarter circle between the middles of two sides, run straight to the longer one.
+            let dx = if code == 0x256d || code == 0x2570 { x - 0.5 } else { 0.5 - x }
+            let dy = if code == 0x256d || code == 0x256e { y - 0.5 } else { 0.5 - y }
+            let px = dx * w
+            let py = dy * h
+            let r = w * 0.5
+            if py > r { sat(line + 0.5 - px.abs()) } else if px < -line - 0.5 || py < -line - 0.5 { 0.0 } else { sat(line + 0.5 - (((px - r) * (px - r) + (py - r) * (py - r)).sqrt() - r).abs()) }
+        }
+        0x25b2 => sat((y - 0.15) * 0.62 * w - (x - 0.5).abs() * w + 0.5) * sat((0.85 - y) * h + 0.5),
+        0x25bc => sat((0.85 - y) * 0.62 * w - (x - 0.5).abs() * w + 0.5) * sat((y - 0.15) * h + 0.5),
+        0x25c0 => sat((x - 0.05) * 0.4 * h - (y - 0.5).abs() * h + 0.5) * sat((0.95 - x) * w + 0.5),
+        0x25b6 => sat((0.95 - x) * 0.4 * h - (y - 0.5).abs() * h + 0.5) * sat((x - 0.05) * w + 0.5),
+        _ => 0.0,
+    }
+}
+
+/// Makes the frame `w` x `h` pixels, in characters `cw` wide.
+pub fn Screen.fit(mut s: Screen, w: u64, h: u64, cw: u64) {
+    if s.cw != cw {
+        s.cw = cw
+        s.ch = cw * 2
+        s.inks.clear()
+        for ch in 32u64..127 { pen(mut s.inks, ch, cw, cw * 2, cw < 7) }
+        let fw = cw.to_f32()
+        let fh = (cw * 2).to_f32()
+        for code in SHAPES {
+            for y in 0..cw * 2 { for x in 0..cw { s.inks.push((sat(shape_ink(code, (x.to_f32() + 0.5) / fw, (y.to_f32() + 0.5) / fh, fw, fh)) * 255.0).to_u8()) } }
+        }
+        for ch in 32u64..127 { pen(mut s.inks, ch, cw * 3, cw * 6, false) }
+    }
+    if s.w != w || s.h != h {
+        s.w = w
+        s.h = h
+    }
+    s.px = Vec.filled(w * h, 0u32)
+}
+
+pub fn Screen.cols(s: Screen) -> u64 { s.w / s.cw }
+pub fn Screen.rows(s: Screen) -> u64 { s.h / s.ch }
+
+/// Where a cell's ink starts, and how far apart its lines are.
+@inline priv fn ink_of(code: u32, cw: u64) -> (u64, u64) {
+    let tile = cw * cw * 2
+    if code >= 32 && code < 127 { return ((code - 32).to_u64() * tile, cw) }
+    if code >= TALL {
+        let piece = ((code >> 8) & 15).to_u64()
+        return ((112 + ((code & 127) - 32).to_u64() * 9) * tile + (piece / 3) * cw * 2 * cw * 3 + (piece % 3) * cw, cw * 3)
+    }
+    for i in 0u64..17 { if SHAPES[i] == code { return ((95 + i) * tile, cw) } }
+    (0, cw)
+}
+
+/// Mixes two colours, `k` of 256 of the first.
+@inline priv fn blend(fg: u32, bg: u32, k: u32) -> u32 {
+    let rb = ((fg & 0xff00ff) * k + (bg & 0xff00ff) * (256 - k)) >> 8
+    let g = ((fg & 0xff00) * k + (bg & 0xff00) * (256 - k)) >> 8
+    (rb & 0xff00ff) | (g & 0xff00)
+}
+
+/// Draws the renderer's characters into `px`, rows in parallel, centred if they do not fill it.
+pub fn Screen.paint(mut s: Screen, r: Renderer) needs { std.tasks.Tasks } {
+    let cw = s.cw
+    let ch = s.ch
+    let w = s.w
+    let cols = std.num.min(r.cols, w / cw)
+    let rows = std.num.min(r.rows, s.h / ch)
+    let left = (w - cols * cw) / 2
+    let top = (s.h - rows * ch) / 2
+    let inks: [u8] = s.inks
+    let bufs: [RowBuf] = r.bufs
+    let band = s.px.slice_mut(top * w, (top + rows * ch) * w)
+    std.tasks.par_for_chunks_mut(mut band, ch * w) { row, mut out =>
+        let codes: [u32] = bufs[row].a
+        let tints: [u64] = bufs[row].b
+        for col in 0..cols {
+            let (at, step) = ink_of(codes[col], cw)
+            let fg = (tints[col] & 0xffffff).to_u32()
+            let bg = ((tints[col] >> 32) & 0xffffff).to_u32()
+            for y in 0..ch {
+                let to = y * w + left + col * cw
+                let from = at + y * step
+                for x in 0..cw {
+                    let k = inks[from + x].to_u32()
+                    out[to + x] = blend(fg, bg, k + (k >> 7))
+                }
+            }
+        }
+    }
+}
+
+test "every character leaves ink, and blocks fill their cell" {
+    let s = Screen.new()
+    s.fit(64, 64, 8)
+    let tile: u64 = 8 * 16
+    for ch in 1u64..95 {
+        let sum: u64 = 0
+        for i in 0..tile { sum += s.inks[ch * tile + i].to_u64() }
+        assert sum > 300
+    }
+    let (full, step) = ink_of(0x2588, 8)
+    assert step == 8
+    for i in 0..tile { assert s.inks[full + i] == 255 }
+    let (tall, wide_) = ink_of(TALL | (8 << 8) | '~', 8)
+    assert tall + 15 * wide_ + 8 <= s.inks.len()
+}
+
+test "mixing colours keeps the ends exact" {
+    assert blend(0x12f0ff, 0x00ff01, 256) == 0x12f0ff
+    assert blend(0x12f0ff, 0x00ff01, 0) == 0x00ff01
+}

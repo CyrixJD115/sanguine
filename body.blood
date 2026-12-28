@@ -1,0 +1,238 @@
+/// Everything that lives in the blood, and the exact 3D shape of each as a distance field.
+namespace sanguine
+
+@derive(Copy, Eq, Show)
+pub enum Kind { Red, Sickle, Virion, Blast, Platelet, Bolt, Gate, Wound, Boss, Hero }
+
+/// One thing in the vessel. `s` is depth along it; `u`, `v` are off the centre line.
+@derive(Copy)
+pub struct Ent {
+    pub kind: Kind
+    pub s: f32
+    pub u: f32
+    pub v: f32
+    pub vs: f32 = 0.0
+    pub vu: f32 = 0.0
+    pub vv: f32 = 0.0
+    pub ax: f32 = 0.0
+    pub ay: f32 = 0.0
+    pub wx: f32 = 0.0
+    pub wy: f32 = 0.0
+    pub r: f32 = 1.0
+    pub hp: f32 = 1.0
+    pub full: f32 = 1.0
+    pub age: f32 = 0.0
+    pub seed: f32 = 0.0
+    pub flash: f32 = 0.0
+    pub open: f32 = 0.0
+    pub power: f32 = 1.0
+    pub pierce: i32 = 0
+    pub mark: u32 = 0
+    pub dead: bool = false
+    /// Which branch of a fork it is in: -1 left, 1 right, 0 where the vessel is one.
+    pub side: f32 = 0.0
+    /// Hidden until you are this close. 0 once it has come out.
+    pub wait: f32 = 0.0
+    /// 0..1 while it comes out of the wall at `fu`, `fv` toward its place at `hu`, `hv`.
+    pub born: f32 = 1.0
+    pub hu: f32 = 0.0
+    pub hv: f32 = 0.0
+    pub fu: f32 = 0.0
+    pub fv: f32 = 0.0
+    /// Swimming up from behind you, harmless until it has turned.
+    pub rear: bool = false
+}
+
+/// What a shape needs to know beyond the point: time, a personal seed, how open it is.
+@derive(Copy)
+pub struct Pose { pub age: f32, pub seed: f32, pub open: f32, pub lean_x: f32 = 0.0, pub lean_y: f32 = 0.0, pub stretch: f32 = 0.0 }
+
+/// Biconcave disc, from the Evans-Fung profile of a real red cell.
+priv fn sd_red(p: V3) -> f32 {
+    let q = p.x * p.x + p.z * p.z
+    let rho = q.sqrt()
+    if rho > 0.98 {
+        let e = rho - 0.86
+        return (e * e + p.y * p.y).sqrt() - 0.10
+    }
+    let half = (1.0 - q).sqrt() * (0.13 + 1.05 * q - 0.72 * q * q)
+    (p.y.abs() - half) * 0.55
+}
+
+/// A red cell bent into a crescent blade by bad haemoglobin.
+priv fn sd_sickle(p: V3) -> f32 {
+    let rho = (p.x * p.x + p.z * p.z).sqrt()
+    let taper = smooth(-0.75, 0.55, p.x)
+    let thick = 0.015 + 0.27 * taper
+    let e = rho - 0.66
+    let ring = (e * e + p.y * p.y * 1.5).sqrt() - thick
+    maxf(ring, -(p.x + 0.62)) * 0.75
+}
+
+/// A capsid bristling with twelve spikes at the corners of an icosahedron.
+priv fn sd_virion(p: V3, pose: Pose) -> f32 {
+    let l = p.len() + 0.0001
+    let x = p.x.abs() / l
+    let y = p.y.abs() / l
+    let z = p.z.abs() / l
+    let k = maxf(maxf(0.5257 * x + 0.8507 * y, 0.5257 * y + 0.8507 * z), 0.5257 * z + 0.8507 * x)
+    let spike = smooth(0.955, 0.995, k)
+    let knob = smooth(0.86, 0.92, l) * smooth(1.06, 0.98, l) * smooth(0.93, 0.965, k)
+    let puff = 0.03 * (pose.age * 5.0 + pose.seed).sin()
+    (l - (0.56 + puff + maxf(spike * 0.38, knob * 0.42))) * 0.55
+}
+
+/// A leukaemic blast: swollen, lumpy, never still.
+priv fn sd_blast(p: V3, pose: Pose) -> f32 {
+    let t = pose.age * 1.7 + pose.seed
+    let lump = (p.x * 5.1 + t).sin() * (p.y * 4.7 + t * 0.8).sin() * (p.z * 5.3 - t * 0.6).sin()
+    let fine = (p.x * 11.0 - t).sin() * (p.y * 12.0).sin() * (p.z * 10.0 + t).sin()
+    (p.len() - 0.80 - lump * 0.13 - fine * 0.045) * 0.7
+}
+
+/// An activated platelet: a small body throwing out arms.
+priv fn sd_platelet(p: V3) -> f32 {
+    let rho = (p.x * p.x + p.z * p.z).sqrt() + 0.0001
+    let c = p.x / rho
+    let s = p.z / rho
+    let c2 = c * c - s * s
+    let s2 = 2.0 * c * s
+    let c5 = (c2 * c2 - s2 * s2) * c - (2.0 * c2 * s2) * s
+    let reach = 0.62 + 0.30 * c5
+    let flat = maxf(rho - reach, 0.0)
+    ((flat * flat + p.y * p.y).sqrt() - 0.20) * 0.6
+}
+
+/// An antibody: the letter Y, flying stem first.
+priv fn sd_bolt(p: V3) -> f32 {
+    let ax = p.x.abs()
+    let stem = v3(p.x, p.y, p.z + clampf(-p.z, 0.0, 0.9)).len()
+    let k = clampf((ax * 0.55 + p.z * 0.83) / 0.9964, 0.0, 0.9)
+    let arm = v3(ax - 0.55 * k, p.y, p.z - 0.83 * k).len()
+    minf(stem, arm) - 0.17
+}
+
+/// You: a neutrophil. Body and false feet melt together, trailing behind the way you move.
+priv fn sd_hero(p: V3, pose: Pose) -> f32 {
+    let t = pose.age
+    let d = v3(p.x, p.y, p.z * (1.0 - 0.25 * pose.stretch)).len() - 0.66
+    let l1 = v3(p.x - 0.52 * (t * 1.9).sin() + pose.lean_x * 0.5, p.y - 0.50 * (t * 1.6 + 1.0).cos() + pose.lean_y * 0.5, p.z + 0.22).len() - 0.32
+    let l2 = v3(p.x + 0.56 * (t * 1.4 + 2.0).sin() + pose.lean_x * 0.6, p.y + 0.46 * (t * 2.1).sin() + pose.lean_y * 0.6, p.z + 0.12).len() - 0.30
+    let l3 = v3(p.x - 0.44 * (t * 1.7 + 4.0).sin() + pose.lean_x * 0.8, p.y + 0.56 * (t * 1.2 + 2.0).cos() + pose.lean_y * 0.8, p.z - 0.05).len() - 0.27
+    let tail = v3(p.x + pose.lean_x * 1.1, p.y + pose.lean_y * 1.1, p.z + 0.72 + 0.55 * pose.stretch).len() - 0.24
+    let ripple = 0.022 * ((p.x * 9.0 + t * 3.0).sin() + (p.y * 10.0 - t * 2.0).sin())
+    (smin(smin(smin(d, l1, 0.42), smin(l2, l3, 0.30), 0.42), tail, 0.55) + ripple) * 0.85
+}
+
+/// The embolus: a mountain of clotted cells wound in fibrin, with a mouth that opens on the beat.
+priv fn sd_boss(p: V3, pose: Pose) -> f32 {
+    let t = pose.age * 0.5
+    let l = p.len()
+    let n = (p.x * 4.0 + t).sin() * (p.y * 4.4 - t).sin() * (p.z * 4.2).sin()
+    let cells = ((p.x * 11.0).sin() + (p.y * 11.0 + 1.0).sin() + (p.z * 11.0 + 2.0).sin()) * 0.026
+    let band = (p.x * 6.0 + p.y * 9.0 + (p.z * 5.0).sin() * 2.0).sin()
+    let fibre = smooth(0.90, 0.99, band) * 0.05
+    let hull = l - (0.80 + n * 0.09 + cells + fibre)
+    // The mouth faces you, down the vessel.
+    let rim = (p.x * p.x + p.y * p.y).sqrt() - 0.42 * pose.open
+    let mouth = maxf(rim, p.z + 0.30)
+    let shell = maxf(hull, -mouth)
+    let core = v3(p.x, p.y, p.z + 0.10).len() - 0.26 - 0.03 * (pose.age * 9.0).sin()
+    minf(shell, core) * 0.6
+}
+
+@inline
+pub fn sd_body(kind: Kind, p: V3, pose: Pose) -> f32 {
+    match kind {
+        .Red => sd_red(p),
+        .Sickle => sd_sickle(p),
+        .Virion => sd_virion(p, pose),
+        .Blast => sd_blast(p, pose),
+        .Platelet => sd_platelet(p),
+        .Bolt => sd_bolt(p),
+        .Hero => sd_hero(p, pose),
+        .Boss => sd_boss(p, pose),
+        .Gate | .Wound => 9.0,
+    }
+}
+
+/// Radius of the sphere, in units of `r`, that surely holds the whole shape.
+pub fn bound_of(kind: Kind) -> f32 {
+    match kind {
+        .Red | .Sickle | .Blast => 1.03,
+        .Virion => 1.06,
+        .Platelet => 1.15,
+        .Bolt => 1.25,
+        .Hero => 1.45,
+        .Boss => 1.08,
+        .Gate | .Wound => 0.0,
+    }
+}
+
+@derive(Copy)
+pub struct Skin { pub base: V3, pub rim: V3, pub gloss: f32, pub lit: V3 }
+
+pub const HELP: V3 = V3 { x: 0.25, y: 0.90, z: 1.0 }
+
+/// The one colour that means each thing, shared by bodies, sparks, halos and labels.
+/// Red is oxygen. Cyan helps you. Yellow, green, magenta and orange are out to kill you.
+pub fn tint(k: Kind) -> V3 {
+    match k {
+        .Red => v3(1.0, 0.10, 0.08),
+        .Platelet | .Gate => HELP,
+        .Sickle => v3(1.0, 0.86, 0.10),
+        .Virion => v3(0.25, 1.0, 0.25),
+        .Blast => v3(1.0, 0.25, 0.95),
+        .Wound | .Boss => v3(1.0, 0.50, 0.08),
+        .Bolt | .Hero => v3(1.0, 1.0, 1.0),
+    }
+}
+
+/// Colour at a surface point.
+pub fn skin_of(kind: Kind, p: V3, pose: Pose) -> Skin {
+    let none = v3(0.0, 0.0, 0.0)
+    match kind {
+        .Red => {
+            let q = p.x * p.x + p.z * p.z
+            Skin { base: v3(1.0, 0.10, 0.07).scale(0.55 + 0.65 * smooth(0.05, 0.6, q)), rim: v3(1.0, 0.30, 0.20), gloss: 0.7, lit: v3(0.34, 0.015, 0.01) }
+        }
+        .Sickle => Skin { base: v3(0.95, 0.72, 0.04), rim: v3(1.0, 0.95, 0.35), gloss: 1.2, lit: v3(0.24, 0.18, 0.0) }
+        .Virion => {
+            let tip = smooth(0.62, 0.95, p.len())
+            let vein = smooth(0.5, 1.0, ((p.x * 9.0).sin() * (p.y * 9.0).sin() * (p.z * 9.0).sin()).abs() * 2.0)
+            Skin {
+                base: v3(0.03, 0.34, 0.08).lerp(v3(0.45, 1.0, 0.25), tip), rim: v3(0.30, 1.0, 0.35), gloss: 0.8,
+                lit: v3(0.10, 0.55, 0.08).scale(0.22 + tip * 0.9 + vein * 0.25),
+            }
+        }
+        .Blast => {
+            let t = pose.age * 1.7 + pose.seed
+            let lump = (p.x * 5.1 + t).sin() * (p.y * 4.7 + t * 0.8).sin() * (p.z * 5.3 - t * 0.6).sin()
+            let k = smooth(-0.35, 0.45, lump)
+            Skin { base: v3(0.45, 0.03, 0.42).lerp(v3(1.0, 0.36, 0.92), k), rim: v3(1.0, 0.55, 1.0), gloss: 0.6, lit: v3(0.24, 0.02, 0.22) }
+        }
+        .Platelet => Skin { base: v3(0.12, 0.75, 0.95), rim: v3(0.60, 1.0, 1.0), gloss: 0.9, lit: v3(0.04, 0.32, 0.42) }
+        .Bolt => Skin { base: v3(1.0, 0.92, 0.70), rim: v3(1.0, 1.0, 0.9), gloss: 0.2, lit: v3(1.1, 1.15, 1.2) }
+        .Hero => {
+            // The many-lobed nucleus shows through the cream.
+            let t = pose.age
+            let n1 = v3(p.x - 0.20, p.y + 0.14 * t.sin(), p.z).len()
+            let n2 = v3(p.x + 0.18, p.y - 0.18, p.z).len()
+            let n3 = v3(p.x + 0.05, p.y + 0.28, p.z).len()
+            let nuc = 1.0 - smooth(0.55, 0.74, smin(smin(n1, n2, 0.25), n3, 0.25))
+            Skin { base: v3(1.0, 0.98, 0.95).lerp(v3(0.55, 0.50, 0.80), nuc * 0.75), rim: v3(0.75, 1.0, 1.0), gloss: 1.0, lit: v3(0.24, 0.25, 0.27) }
+        }
+        .Boss => {
+            let l = p.len()
+            let band = (p.x * 6.0 + p.y * 9.0 + (p.z * 5.0).sin() * 2.0).sin()
+            let fibre = smooth(0.86, 0.98, band)
+            let core = 1.0 - smooth(0.34, 0.42, v3(p.x, p.y, p.z + 0.10).len())
+            let cells = (p.x * 11.0).sin() + (p.y * 11.0 + 1.0).sin() + (p.z * 11.0 + 2.0).sin()
+            Skin {
+                base: v3(0.80, 0.30, 0.04).scale(0.75 + 0.28 * cells).lerp(v3(1.0, 0.80, 0.45), fibre), rim: v3(1.0, 0.55, 0.12),
+                gloss: 0.5, lit: v3(1.9, 1.25, 0.55).scale(core).add(v3(0.50, 0.14, 0.01).scale(smooth(0.72, 0.5, l) * (1.0 - core))),
+            }
+        }
+        .Gate | .Wound => Skin { base: none, rim: none, gloss: 0.0, lit: none }
+    }
+}

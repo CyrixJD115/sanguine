@@ -1,0 +1,19 @@
+/// SANGUINE: ride the bloodstream and reach the heart before it stops.
+/// Everything on screen is a character, every pixel of every character is drawn here, and all of it
+/// is Blood: the only things not in this folder are the calls each system itself answers.
+Package {
+    name: "sanguine"
+    version: "0.2.0"
+    entry: "sanguine.main"
+    toolchain: "0.0.25"
+    ffi: Ffi {
+        symbols: [
+            "@indirect", "dlopen", "dlsym", "shmget", "shmat", "shmdt", "shmctl", "memcpy", "GetModuleHandleW", "GlobalAlloc", "lstrcpyW",
+            "SetProcessDpiAwarenessContext", "timeBeginPeriod", "DefWindowProcW", "RegisterClassExW", "CreateWindowExW", "ShowWindow", "SetForegroundWindow",
+            "GetForegroundWindow", "IsWindow", "IsIconic", "DestroyWindow", "PeekMessageW", "DispatchMessageW", "MsgWaitForMultipleObjects", "GetClientRect",
+            "SetWindowLongPtrW", "SetWindowPos", "GetSystemMetrics", "LoadCursorW", "SetCursor", "SetCapture", "ReleaseCapture", "GetDC", "SetDIBitsToDevice",
+            "waveOut*", "sanguine_*",
+        ]
+        windows: Link { libs: ["user32", "gdi32", "winmm"], ld_flags: ["-Wl,/SUBSYSTEM:WINDOWS"] }
+    }
+}

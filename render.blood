@@ -1,0 +1,536 @@
+/// The renderer. Eight rays a cell are marched through the vessel, every body is sphere-traced
+/// as a distance field, and each group of eight becomes one character. Rows run in parallel.
+namespace sanguine
+
+pub const SUB_X: u64 = 2
+pub const SUB_Y: u64 = 4
+pub const SLICES: u64 = 460
+pub const FAR: f32 = 100.0
+/// Above this many characters the picture is fine enough to trace walls more coarsely.
+/// Samples across that share the first part of their way to the wall.
+priv const BUNDLE: u64 = 8
+pub const FINE_CELLS: u64 = 11000
+
+@derive(Copy)
+pub struct Px { pub r: f32, pub g: f32, pub b: f32, pub t: f32 }
+
+/// One row of cells: its samples, then for each cell its character in `a`, and in `b` the
+/// character's colour with the colour behind it in the high half.
+pub struct RowBuf { pub px: Vec<Px>, pub a: Vec<u32>, pub b: Vec<u64> }
+
+@derive(Copy)
+pub struct Camera { pub at: V3, pub fwd: V3, pub right: V3, pub up: V3, pub zoom: f32 }
+
+/// A body made ready to trace.
+@derive(Copy)
+pub struct Body {
+    pub kind: Kind
+    pub at: V3
+    pub r: f32
+    pub bx: V3
+    pub by: V3
+    pub bz: V3
+    pub pose: Pose
+    pub flash: f32
+    pub x0: f32
+    pub x1: f32
+    pub y0: f32
+    pub y1: f32
+}
+
+/// Light added in screen space: sparks, halos, droplets.
+@derive(Copy)
+pub struct Glow { pub x: f32, pub y: f32, pub rad: f32, pub t: f32, pub c: V3 }
+
+/// A fibrin web across the vessel with one hole in it.
+@derive(Copy)
+pub struct Web { pub s: f32, pub cx: f32, pub cy: f32, pub hx: f32, pub hy: f32, pub hole: f32, pub hurt: f32, pub flash: f32, pub seed: f32 }
+
+/// A tear in the wall.
+@derive(Copy)
+pub struct Tear { pub at: V3, pub r: f32, pub age: f32 }
+
+pub struct Scene {
+    pub cam: Camera
+    pub z0: f32
+    pub slices: Vec<Slice>
+    pub zone: Zone
+    pub bodies: Vec<Body>
+    pub glows: Vec<Glow>
+    pub webs: Vec<Web>
+    pub tears: Vec<Tear>
+    pub time: f32
+    /// 0..1, the squeeze of the heart right now.
+    pub beat: f32
+    /// Vessel colour drains as the heart fails.
+    pub pallor: f32
+    /// Lights out toward the edges when close to death.
+    pub vignette: f32
+    pub hurt: f32
+    pub rush: f32
+    pub exposure: f32
+}
+
+pub struct Renderer {
+    pub cols: u64
+    pub rows: u64
+    pub lut: GlyphLut
+    pub tissue: Vec<Texel>
+    pub bufs: Vec<RowBuf>
+    /// Blood on the lens, one value per sample; it runs down the glass.
+    pub lens: Vec<f32>
+}
+
+pub fn Renderer.new(cols: u64, rows: u64) -> Renderer {
+    let r = Renderer { cols: 0, rows: 0, lut: GlyphLut.build(), tissue: grow_tissue(), bufs: [], lens: [] }
+    r.resize(cols, rows)
+    r
+}
+
+pub fn Renderer.resize(mut r: Renderer, cols: u64, rows: u64) {
+    if cols == r.cols && rows == r.rows { return }
+    r.cols = cols
+    r.rows = rows
+    r.bufs.clear()
+    for _ in 0..rows {
+        r.bufs.push(RowBuf {
+            px: Vec.filled(cols * SUB_X * SUB_Y, Px { r: 0.0, g: 0.0, b: 0.0, t: FAR }),
+            a: Vec.filled(cols, 32u32), b: Vec.filled(cols, 0u64),
+        })
+    }
+    r.lens = Vec.filled(cols * SUB_X * rows * SUB_Y, 0.0)
+}
+
+/// Screen position (in samples) and depth of a world point; depth <= 0 is behind the camera.
+pub fn Camera.project(c: Camera, p: V3, w: f32, h: f32) -> V3 {
+    let q = p.sub(c.at)
+    let z = q.dot(c.fwd)
+    if z < 0.05 { return v3(0.0, 0.0, -1.0) }
+    let k = h * 0.5 / (c.zoom * z)
+    v3(w * 0.5 + q.dot(c.right) * k, h * 0.5 - q.dot(c.up) * k, z)
+}
+
+/// The ray direction through a sample.
+@inline
+pub fn Camera.ray(c: Camera, x: f32, y: f32, w: f32, h: f32) -> V3 {
+    let k = c.zoom * 2.0 / h
+    c.fwd.mad(c.right, (x - w * 0.5) * k).mad(c.up, (h * 0.5 - y) * k).unit()
+}
+
+/// Fills `out` with the vessel ahead of the camera.
+pub fn cut_vessel(mut out: Vec<Slice>, z0: f32, beat_wave: f32, wave_s: f32) {
+    out.clear()
+    for i in 0..SLICES { out.push(cut_slice(z0 + i.to_f32() * SLICE_STEP, beat_wave, wave_s)) }
+}
+
+@inline
+priv fn slice_mix(v: [Slice], z0: f32, z: f32) -> Slice {
+    let f = clampf((z - z0) / SLICE_STEP, 0.0, SLICES.to_f32() - 2.0)
+    let i = f.to_u64()
+    let k = f - i.to_f32()
+    let a = v[i]
+    let b = v[i + 1]
+    Slice {
+        x: mix(a.x, b.x, k), y: mix(a.y, b.y, k), r: mix(a.r, b.r, k),
+        fa: mix(a.fa, b.fa, k), fb: mix(a.fb, b.fb, k), glow: mix(a.glow, b.glow, k), split: mix(a.split, b.split, k),
+    }
+}
+
+/// Room left between a point and the wall.
+@inline
+priv fn wall_gap(sl: Slice, x: f32, y: f32) -> f32 {
+    // Where the vessel forks, whichever branch is nearer.
+    let mid = x - sl.x
+    let dx = if mid > 0.0 { mid - sl.split } else { mid + sl.split }
+    let dy = y - sl.y
+    let rho = (dx * dx + dy * dy).sqrt() + 0.0001
+    let c = dx / rho
+    let s = dy / rho
+    let c3 = c * (4.0 * c * c - 3.0)
+    let s3 = s * (3.0 - 4.0 * s * s)
+    sl.r + c3 * sl.fa + s3 * sl.fb - rho
+}
+
+/// How far a whole bundle of rays around `d` can go together: up to where the wall comes within
+/// the bundle's own width. `spread` is that half width per unit travelled.
+priv fn trace_bundle(sc: Scene, sl: [Slice], o: V3, d: V3, spread: f32) -> f32 {
+    let t: f32 = 0.3
+    for _ in 0u64..40 {
+        let free = wall_gap(slice_mix(sl, sc.z0, o.z + d.z * t), o.x + d.x * t, o.y + d.y * t) - spread * t * 1.6 - 0.04
+        if free < 0.03 + t * 0.004 || t > FAR { break }
+        t += free * 0.80
+    }
+    maxf(t, 0.3)
+}
+
+priv fn trace_wall(sc: Scene, sl: [Slice], tissue: [Texel], o: V3, d: V3, start: f32) -> (V3, f32) {
+    let t = start
+    let prev_t = start
+    let prev = 1.0
+    let seen = false
+    let hit = false
+    for _ in 0u64..48 {
+        let g = wall_gap(slice_mix(sl, sc.z0, o.z + d.z * t), o.x + d.x * t, o.y + d.y * t)
+        if g < 0.0 {
+            // Overshot: one secant step back onto the surface.
+            t = prev_t + (t - prev_t) * prev / (prev - g + 0.0001)
+            hit = true
+            break
+        }
+        if t > FAR { break }
+        // The gap closes almost in a straight line, so the last two readings say where the wall is.
+        let fall = (prev - g) / maxf(t - prev_t, 0.0001)
+        let ahead = if seen && fall > 0.02 { clampf(g / fall, g * 1.05, g * 4.0) } else { g * 1.05 }
+        seen = true
+        prev = g
+        prev_t = t
+        t += ahead + 0.03 + t * 0.003
+    }
+    let zn = sc.zone
+    let deep = zn.fog.scale(1.55 + sc.beat * 0.55)
+    if !hit { return (deep, FAR) }
+    let p = o.mad(d, t)
+    let a = slice_mix(sl, sc.z0, p.z)
+    let b = slice_mix(sl, sc.z0, p.z + 0.4)
+    let side: f32 = if p.x > a.x { 1.0 } else { -1.0 }
+    let dx = p.x - a.x - side * a.split
+    let dy = p.y - a.y
+    let rho = (dx * dx + dy * dy).sqrt() + 0.0001
+    let c = dx / rho
+    let s = dy / rho
+    let c3 = c * (4.0 * c * c - 3.0)
+    let s3 = s * (3.0 - 4.0 * s * s)
+    let bend = 3.0 * (c3 * a.fb - s3 * a.fa) / rho
+    let slope = ((b.r - a.r) + c * (b.x - a.x + side * (b.split - a.split)) + s * (b.y - a.y)) * 2.5
+    let tu = (turn(dy, dx) * TEX.to_f32()).to_u64() & (TEX - 1)
+    let tv = (p.z * 17.0).to_i64().to_u64() & (TEX - 1)
+    let tx = tissue[tv * TEX + tu]
+    // Fine relief fades with distance so far walls do not sparkle.
+    let bump = 5.5 / (1.0 + t * 0.05)
+    let along = bend - tx.du * bump
+    let n = v3(-c - s * along, -s + c * along, slope - tx.dv * bump).unit()
+    let l = v3(-d.x, -d.y, -d.z)
+    // Light reach scales with the vessel, so the aorta is as readable as a capillary.
+    let q = t / zn.radius
+    let lamp = 2.5 / (1.0 + q * q * 0.20)
+    let key = sat(n.x * -0.42 + n.y * 0.80 + 0.30)
+    let diff = sat(n.dot(l) * 0.62 + 0.04) * 0.85 + key * key * 0.62
+    // A second light from deeper in the body: it rims the folds.
+    let back = sat(-n.z * -0.7 + 0.1) * (0.18 + sc.beat * 0.45)
+    let hv = l.add(v3(0.25, 0.45, -0.2)).unit()
+    let sp = sat(n.dot(hv))
+    let sp4 = sp * sp * sp * sp
+    let spec = sp4 * sp4 * sp4 * 0.55 * lamp
+    // Bands of smooth muscle circle the vessel; they are what the eye reads speed and depth from.
+    let band = (p.z * 0.92 + c3 * 0.45 + tx.h * 0.8).sin()
+    let relief = (0.14 + tx.h * tx.h * 1.25) * (0.30 + 0.70 * smooth(-0.95, -0.1, band)) * (1.0 + 0.55 * smooth(0.55, 1.0, band))
+    // Walls are the stage, not the actors: they stay below the brightness of anything alive.
+    let near = 0.34 + 0.66 * smooth(0.4, 2.6, q)
+    let k = (diff * lamp * near + 0.03) * relief * 0.62
+    let throb = (tx.vein * (0.05 + sc.beat * 0.40 + a.glow * 1.5) * (0.2 + 0.5 * lamp) + a.glow * 0.55 * relief) * near
+    // Hoops of light round the vessel: they show its shape ahead, and stream past to show speed.
+    let hoop = smooth(0.955, 1.0, (p.z * 0.449).sin()) * smooth(3.0, 14.0, t) * (0.55 + sc.beat * 0.5) * (0.35 + 0.65 * tx.h)
+    let col = zn.wall.scale(k).add(zn.vein.scale(throb * 0.55 + hoop * 0.8)).add(zn.fog.scale(back * relief * 1.2)).add(v3(0.60, 0.70, 0.95).scale(spec * near * 0.35))
+    for w in sc.tears {
+        let q = p.sub(w.at)
+        let far = q.dot(q)
+        let reach = w.r * 3.2
+        if far < reach * reach {
+            let dist = far.sqrt()
+            let ang = turn(q.z, dx * q.y - dy * q.x)
+            let jag = w.r * (0.75 + 0.35 * (ang * TAU * 5.0 + w.age).sin() * (ang * TAU * 3.0).cos())
+            let gash = smooth(jag, jag * 0.55, dist)
+            let halo = smooth(reach, 0.0, dist)
+            let streak = 0.6 + 0.4 * (ang * TAU * 11.0 - w.age * 7.0 + dist * 2.0).sin()
+            col = col.add(v3(1.4, 0.60, 0.08).scale(halo * halo * streak * 0.9)).lerp(v3(1.7, 1.25, 0.55), gash)
+        }
+    }
+    // The light at the far end only shows from a distance; what is near keeps its own colour.
+    let haze = 1.0 - (-maxf(t - 8.0, 0.0) * 0.024).exp()
+    (col.lerp(deep, haze), t)
+}
+
+/// The web across the vessel: clotted mass, bright fibrin strands, a glowing way through.
+priv fn trace_web(w: Web, tissue: [Texel], o: V3, d: V3, near: f32, time: f32) -> Option<(V3, f32, f32)> {
+    if d.z < 0.02 { return .None }
+    let t = (w.s - o.z) / d.z
+    if t < 0.4 || t > near { return .None }
+    let x = o.x + d.x * t - w.cx - w.hx
+    let y = o.y + d.y * t - w.cy - w.hy
+    let rho = (x * x + y * y).sqrt()
+    let ang = turn(y, x)
+    let wob = 0.10 * (ang * TAU * 5.0 + w.seed).sin() + 0.06 * (ang * TAU * 11.0 + time * 1.5).sin()
+    let hole = w.hole * (1.0 + wob)
+    if rho < hole {
+        let k = smooth(hole * 0.72, hole, rho)
+        return .Some((HELP.scale(k * 1.1), t, k * 0.70))
+    }
+    let tu = (ang * 512.0).to_u64() & (TEX - 1)
+    let tv = (rho * 38.0 + w.seed * 40.0).to_u64() & (TEX - 1)
+    let tx = tissue[tv * TEX + tu]
+    let spoke = ((ang * 17.0 + 0.10 * (rho * 1.7 + w.seed).sin()).fract() - 0.5).abs()
+    let hoop = ((rho * 0.42 + 0.22 * (ang * TAU * 4.0 + w.seed).sin()).fract() - 0.5).abs()
+    let wide = 0.10 / (0.6 + rho * 0.28)
+    let strand = maxf(smooth(wide, 0.0, 0.5 - spoke), smooth(0.13, 0.0, 0.5 - hoop) * 0.8)
+    let lamp = 1.2 / (1.0 + t * t * 0.0035)
+    let rim = smooth(hole + 0.7, hole, rho)
+    let mass = v3(0.20, 0.17, 0.22).scale((0.25 + tx.h * 0.95) * lamp)
+    let col = mass.lerp(v3(0.92, 0.86, 0.78).scale(0.20 + lamp * 0.62), strand * (1.0 - w.hurt * 0.4))
+        .add(HELP.scale(rim * 1.5)).add(v3(1.0, 0.8, 0.6).scale(w.flash))
+    .Some((col.lerp(v3(0.08, 0.08, 0.12), 1.0 - (-t * 0.012).exp()), t, 1.0))
+}
+
+priv fn trace_body(sc: Scene, e: Body, o: V3, d: V3, mut px: Px) {
+    let oc = o.sub(e.at)
+    let reach = e.r * bound_of(e.kind)
+    let b = oc.dot(d)
+    let disc = b * b - oc.dot(oc) + reach * reach
+    if disc <= 0.0 { return }
+    let half = disc.sqrt()
+    let t = maxf(-b - half, 0.05)
+    let exit = -b + half
+    if t > px.t || exit < 0.05 { return }
+    let inv = 1.0 / e.r
+    // March in the body's own frame, in units of its radius.
+    let lo = v3(oc.dot(e.bx) * inv, oc.dot(e.by) * inv, oc.dot(e.bz) * inv)
+    let ld = v3(d.dot(e.bx) * inv, d.dot(e.by) * inv, d.dot(e.bz) * inv)
+    let close: f32 = 9.0
+    let steps: u64 = if e.kind == .Boss { 40 } else { 22 }
+    for _ in 0..steps {
+        let p = lo.mad(ld, t)
+        let g = sd_body(e.kind, p, e.pose)
+        if g < 0.012 {
+            if t > px.t { return }
+            let h: f32 = 0.03
+            let nl = v3(
+                sd_body(e.kind, v3(p.x + h, p.y, p.z), e.pose) - g,
+                sd_body(e.kind, v3(p.x, p.y + h, p.z), e.pose) - g,
+                sd_body(e.kind, v3(p.x, p.y, p.z + h), e.pose) - g,
+            ).unit()
+            let n = e.bx.scale(nl.x).add(e.by.scale(nl.y)).add(e.bz.scale(nl.z))
+            let sk = skin_of(e.kind, p, e.pose)
+            let view = v3(-d.x, -d.y, -d.z)
+            let sun = view.add(sc.cam.up.scale(0.75)).add(sc.cam.right.scale(-0.45)).unit()
+            let diff = sat(n.dot(sun) * 0.72 + 0.28)
+            let facing = sat(n.dot(view))
+            let rim = (1.0 - facing) * (1.0 - facing)
+            let hv = sun.add(view).unit()
+            let sp = sat(n.dot(hv))
+            let sp4 = sp * sp * sp * sp
+            let spec = sp4 * sp4 * sp4 * sp4 * sk.gloss
+            // What can kill you stays lit however deep it is.
+            let lamp = maxf(1.75 / (1.0 + t * t * 0.0010), if threat(e.kind) { 1.25 } else { 0.0 })
+            let col = sk.base.scale((0.10 + diff * diff) * lamp * 1.25).add(sk.rim.scale(rim * (0.75 + sc.beat * 0.45) * lamp))
+                .add(v3(1.0, 0.93, 0.86).scale(spec * lamp)).add(sk.lit)
+            let lit = col.lerp(v3(1.6, 1.3, 1.0), sat(e.flash) * 0.8)
+            let seen = lit.lerp(sc.zone.fog.scale(1.55 + sc.beat * 0.55), 1.0 - (-t * 0.004).exp())
+            px = Px { r: seen.x, g: seen.y, b: seen.z, t }
+            return
+        }
+        close = minf(close, g)
+        t += maxf(g, 0.008) * e.r
+        if t > exit || t > px.t { break }
+    }
+    // A near miss darkens what is behind: a soft ink outline that lifts bodies off the wall.
+    if close < 0.20 && e.kind != .Bolt {
+        let k = 0.12 + 0.88 * smooth(0.02, 0.20, close)
+        px.r *= k
+        px.g *= k
+        px.b *= k
+    }
+}
+
+/// Marks where on screen a body can be, so rows and columns it misses cost nothing.
+pub fn frame_body(cam: Camera, mut e: Body, w: f32, h: f32) -> bool {
+    let q = e.at.sub(cam.at)
+    let z = q.dot(cam.fwd)
+    let reach = e.r * bound_of(e.kind)
+    if z < -reach || z > FAR { return false }
+    if z < reach * 1.6 {
+        // Close enough to wrap around the camera.
+        e.x0 = 0.0; e.x1 = w; e.y0 = 0.0; e.y1 = h
+        return true
+    }
+    let c = cam.project(e.at, w, h)
+    let k = h * 0.5 / (cam.zoom * (z - reach * 0.8)) * reach * 1.25 + 2.0
+    e.x0 = c.x - k; e.x1 = c.x + k; e.y0 = c.y - k; e.y1 = c.y + k
+    e.x1 > 0.0 && e.x0 < w && e.y1 > 0.0 && e.y0 < h
+}
+
+priv fn render_row(sc: Scene, lut: [u8], ramp: [u8], tissue: [Texel], lens: [f32], cols: u64, rows: u64, row: u64, mut rb: RowBuf) {
+    let wide = cols * SUB_X
+    let w = wide.to_f32()
+    let h = (rows * SUB_Y).to_f32()
+    let sl: [Slice] = sc.slices
+    let cam = sc.cam
+    // With many small characters one wall ray serves four samples: the walls are only the stage,
+    // and it leaves the time for everything that matters to be traced in full.
+    let block: u64 = if cols * rows > FINE_CELLS { 2 } else { 1 }
+    let half = block.to_f32() * 0.5
+    let starts: Vec<f32> = Vec.filled(wide / BUNDLE + 1, 0.3)
+    let reach = (BUNDLE * BUNDLE + SUB_Y * SUB_Y).to_f32().sqrt() * 0.5
+    let spread = reach * cam.zoom * 2.0 / h
+    for sy in 0..SUB_Y {
+        let base = sy * wide
+        if sy % block != 0 {
+            for sx in 0..wide { rb.px[base + sx] = rb.px[base - wide + sx] }
+            continue
+        }
+        let y = (row * SUB_Y + sy).to_f32() + half
+        for sx in 0..wide {
+            if sx % block != 0 {
+                rb.px[base + sx] = rb.px[base + sx - 1]
+                continue
+            }
+            if sx % BUNDLE == 0 && sy == 0 {
+                starts[sx / BUNDLE] = trace_bundle(sc, sl, cam.at, cam.ray((sx + BUNDLE / 2).to_f32(), (row * SUB_Y + SUB_Y / 2).to_f32(), w, h), spread)
+            }
+            let (c, t) = trace_wall(sc, sl, tissue, cam.at, cam.ray(sx.to_f32() + half, y, w, h), starts[sx / BUNDLE])
+            rb.px[base + sx] = Px { r: c.x, g: c.y, b: c.z, t }
+        }
+    }
+    for sy in 0..SUB_Y {
+        let y = (row * SUB_Y + sy).to_f32() + 0.5
+        let base = sy * wide
+        for sx in 0..(if sc.webs.len() > 0 { wide } else { 0 }) {
+            let d = cam.ray(sx.to_f32() + 0.5, y, w, h)
+            let px: Px = rb.px[base + sx]
+            for g in sc.webs {
+                if trace_web(g, tissue, cam.at, d, px.t, sc.time) is .Some(hit) {
+                    let k = hit.2
+                    px = Px { r: mix(px.r, hit.0.x, k), g: mix(px.g, hit.0.y, k), b: mix(px.b, hit.0.z, k), t: if k > 0.9 { hit.1 } else { px.t } }
+                }
+            }
+            rb.px[base + sx] = px
+        }
+        for e in sc.bodies {
+            if y >= e.y0 && y <= e.y1 {
+                let from = maxf(e.x0, 0.0).to_u64()
+                let to = minf(maxf(e.x1, 0.0) + 1.0, w).to_u64()
+                for sx in from..to {
+                    let d = cam.ray(sx.to_f32() + 0.5, y, w, h)
+                    trace_body(sc, e, cam.at, d, mut rb.px[base + sx])
+                }
+            }
+        }
+        for g in sc.glows {
+            let dy = y - g.y
+            if dy.abs() <= g.rad {
+                let span = (g.rad * g.rad - dy * dy).sqrt()
+                let from = clampf(g.x - span, 0.0, w).to_u64()
+                let to = clampf(g.x + span + 1.0, 0.0, w).to_u64()
+                let ir = 1.0 / (g.rad * g.rad)
+                for sx in from..to {
+                    let q: Px = rb.px[base + sx]
+                    if g.t < q.t + 0.6 {
+                        let dx = sx.to_f32() + 0.5 - g.x
+                        let k = sat(1.0 - (dx * dx + dy * dy) * ir)
+                        let kk = k * k
+                        rb.px[base + sx] = Px { r: q.r + g.c.x * kk, g: q.g + g.c.y * kk, b: q.b + g.c.z * kk, t: q.t }
+                    }
+                }
+            }
+        }
+    }
+    resolve_row(sc, lut, ramp, lens, cols, rows, row, mut rb)
+}
+
+@inline priv fn tone(x: f32) -> f32 { x / (1.0 + x * 0.42) }
+@inline priv fn to8(x: f32) -> u32 { (sat(x) * 255.0).to_u32() }
+
+/// Packs a colour as 0xRRGGBB.
+@inline
+pub fn pack_rgb(c: V3) -> u32 {
+    (to8(c.x) << 16) | (to8(c.y) << 8) | to8(c.z)
+}
+
+/// Turns samples into characters: density and shape from the eight brightnesses, colour from
+/// their mean, and a faint wash of the darkest behind.
+priv fn resolve_row(sc: Scene, lut: [u8], ramp: [u8], lens: [f32], cols: u64, rows: u64, row: u64, mut rb: RowBuf) {
+    let wide = cols * SUB_X
+    let hw = wide.to_f32() * 0.5
+    let hh = (rows * SUB_Y).to_f32() * 0.5
+    let l: [f32; 8] = [0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0]
+    for col in 0..cols {
+        let sum = v3(0.0, 0.0, 0.0)
+        let top: f32 = 0.0
+        let low: f32 = 9.0
+        let dark = v3(0.0, 0.0, 0.0)
+        let ex = (col.to_f32() * 2.0 + 1.0 - hw) / hw
+        let ey = (row.to_f32() * 4.0 + 2.0 - hh) / hh
+        let edge = ex * ex * 0.60 + ey * ey * 0.40
+        let shade = sc.exposure * (1.0 - sat(edge * (0.52 + sc.vignette * 1.6)))
+        for j in 0u64..8 {
+            let sx = col * 2 + (j & 1)
+            let sy = j >> 1
+            let q: Px = rb.px[sy * wide + sx]
+            let c = v3(q.r, q.g, q.b).scale(shade)
+            let li = (row * SUB_Y + sy) * wide + sx
+            let wet = lens[li]
+            if wet > 0.05 {
+                // Liquid: lit from the upper left, by the slope of its own surface.
+                let ri = lens[if sx + 1 < wide { li + 1 } else { li }]
+                let dn = lens[if li + wide < lens.len() { li + wide } else { li }]
+                let le = lens[if sx > 0 { li - 1 } else { li }]
+                let up = lens[if li >= wide { li - wide } else { li }]
+                let slope = (ri - le) * 0.42 + (dn - up) * 0.62
+                let body = smooth(0.05, 0.45, wet)
+                let lit = 0.50 + clampf(slope, -0.8, 1.0) * 0.62 + 0.10 * minf(wet, 1.0)
+                let shine = smooth(0.52, 0.95, slope) * smooth(0.25, 0.6, wet)
+                c = c.scale(1.0 - body * 0.88).add(v3(1.35, 0.045, 0.05).scale(body * maxf(lit, 0.10))).add(v3(1.0, 0.62, 0.50).scale(shine * 0.9))
+            }
+            c = c.add(v3(0.55, 0.0, 0.01).scale(sc.hurt * edge))
+            let grey = (c.x + c.y + c.z) * 0.30
+            c = c.lerp(v3(grey * 1.05, grey * 0.86, grey * 0.84), sc.pallor)
+            c = v3(tone(c.x), tone(c.y), tone(c.z))
+            let m = maxf(c.x, maxf(c.y, c.z)) * 0.78 + (c.x + c.y + c.z) * 0.0734
+            l[j] = m
+            sum = sum.add(c)
+            if m > top { top = m }
+            if m < low {
+                low = m
+                dark = c
+            }
+        }
+        if top < 0.012 {
+            rb.a[col] = 32
+            rb.b[col] = pack_rgb(dark.scale(0.6)).to_u64() * 0x1_0000_0001
+        } else {
+            // Dense characters where it is bright, sparse where it is dark.
+            let dense = top.sqrt() * 1.04
+            let g: u8 = ' '
+            if low > top * 0.62 {
+                let all: f32 = 0.0
+                for j in 0u64..8 { all += l[j] }
+                let lv = sat((all * 0.125).sqrt() * 1.04 - 0.02) * (RAMP_LEVELS - 1).to_f32()
+                let h = hash01(col.to_u32(), row.to_u32() + 41)
+                g = ramp[lv.to_u64() * 4 + (h * 3.99).to_u64()]
+            } else {
+                let key: u64 = 0
+                for j in 0u64..8 {
+                    let rel = l[j] / top
+                    let q = clampf(rel * rel * dense * 3.0 + 0.45, 0.0, 3.0).to_u64()
+                    key = key | (q << (j * 2))
+                }
+                g = lut[key]
+            }
+            let mean = sum.scale(0.125)
+            let peak = maxf(mean.x, maxf(mean.y, mean.z)) + 0.0001
+            let bright = minf(1.0, 0.09 + top * 1.12)
+            let fg = mean.scale(bright / peak)
+            rb.a[col] = g.to_u32()
+            rb.b[col] = pack_rgb(fg).to_u64() | (pack_rgb(dark.scale(0.30 + 0.38 * sat(low * 1.4))).to_u64() << 32)
+        }
+    }
+}
+
+/// Draws the whole scene, rows in parallel.
+pub fn Renderer.draw(mut r: Renderer, sc: Scene) needs { std.tasks.Tasks } {
+    let lut: [u8] = r.lut.best
+    let ramp: [u8] = r.lut.ramp
+    let tissue: [Texel] = r.tissue
+    let lens: [f32] = r.lens
+    let cols = r.cols
+    let rows = r.rows
+    std.tasks.par_for_chunks_mut(mut r.bufs.view_of_mut(), 1) { i, mut ch => render_row(sc, lut, ramp, tissue, lens, cols, rows, i, mut ch[0]) }
+}

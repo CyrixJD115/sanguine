@@ -1,0 +1,56 @@
+/// One finished frame: world, liquid on the glass, then the display over both.
+namespace sanguine
+
+/// Draws everything into the renderer's rows. `hover` is the choice under the pointer, or -1.
+pub fn compose(mut r: Renderer, g: Game, glass: Glass, mut slices: Vec<Slice>, best: u64, hover: i64) needs { std.tasks.Tasks } {
+    let sc = g.scene(r.cols, r.rows, mut slices)
+    if g.phase == .Mutate {
+        sc.bodies.clear()
+        sc.webs.clear()
+        sc.glows.clear()
+        // Emblems, floating inside their cards, lit like everything else.
+        let h = (r.rows * SUB_Y).to_f32()
+        let w = (r.cols * SUB_X).to_f32()
+        for i in 0u64..3 {
+            let b = card(r.cols, r.rows, i)
+            let ax = ((b.x + b.w / 2).to_f32() * 2.0 - w * 0.5) * 2.0 / h
+            let words = card_words(r.cols, r.rows)
+            let ay = (h * 0.5 - (b.y.to_f32() + (b.h - words).to_f32() * 0.5) * 4.0) * 2.0 / h
+            let at = sc.cam.at.add(sc.cam.fwd.mad(sc.cam.right, ax * sc.cam.zoom).mad(sc.cam.up, ay * sc.cam.zoom).scale(5.0))
+            let on = hover == i.to_i64()
+            let t = g.phase_t * (if on { 2.4 } else { 0.9 }) + i.to_f32()
+            let c = t.cos()
+            let s = t.sin()
+            let kind = gene_body(g.offer[i])
+            let size = minf((b.h - words - 1).to_f32() * 4.0, b.w.to_f32() * 1.7) / h * 5.0 * sc.cam.zoom * 0.92 / bound_of(kind)
+            let e = Body {
+                kind, at, r: size * smooth(0.0, 0.35, g.phase_t) * (if on { 1.08 } else { 0.94 }), bx: v3(c, 0.0, -s), by: v3(s * 0.8, 0.6, c * 0.8), bz: v3(s * 0.6, -0.8, c * 0.6),
+                pose: Pose { age: g.phase_t * 2.0, seed: 1.0, open: 0.5 + 0.5 * g.squeeze }, flash: if on { 0.12 } else { 0.0 }, x0: 0.0, x1: 0.0, y0: 0.0, y1: 0.0,
+            }
+            if kind == .Boss || kind == .Hero {
+                e.bx = v3(1.0, 0.0, 0.0)
+                e.by = v3(0.0, 1.0, 0.0)
+                e.bz = v3(0.0, 0.0, 1.0)
+            }
+            if frame_body(sc.cam, mut e, w, h) { sc.bodies.push(e) }
+        }
+        sc.exposure = maxf(sc.exposure, 0.95)
+    }
+    glass.paint(mut r.lens)
+    r.draw(sc)
+    match g.phase {
+        .Title => r.title(g, best, hover),
+        .Play | .Dying => r.hud(g),
+        .Mutate => r.genes(g, hover),
+        .Dead | .Won => r.ending(g, best),
+    }
+}
+
+/// Puts the logo where this screen size wants it.
+pub fn set_title(mut glass: Glass) {
+    let w = glass.w.to_f32()
+    let h = glass.h.to_f32()
+    let wide_ = minf(w * 0.84, h * 2.35)
+    glass.pour("SANGUINE", w * 0.5, h * 0.15, wide_, minf(h * 0.27, wide_ * 0.24))
+    glass.goal = 0.07
+}

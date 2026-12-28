@@ -1,0 +1,154 @@
+/// The game's own window on every system. What differs lives in `x11`, `win32` and `appkit`: each
+/// opens a window, says what the hands did, and shows a frame of pixels. No terminal, no toolkit,
+/// no C: only calls to the system itself.
+namespace sanguine
+
+/// What a key means here. Movement goes by where a key sits, so it fits the hand on any layout.
+@derive(Copy, Eq, Show)
+pub enum Act { None, Left, Right, Up, Down, Fire, Surge, Storm, Mute, Pause, Enter, Escape, One, Two, Three, Bigger, Smaller, Full }
+
+priv fn Act.bit(a: Act) -> u8 {
+    let all: [Act; 18] = [.None, .Left, .Right, .Up, .Down, .Fire, .Surge, .Storm, .Mute, .Pause, .Enter, .Escape, .One, .Two, .Three, .Bigger, .Smaller, .Full]
+    for i in 0u64..18 { if all[i] == a { return i.to_u8() } }
+    0
+}
+
+@derive(Copy, Show)
+pub enum Happening {
+    Key { act: Act, on: bool },
+    /// The pointer, in pixels from the top left.
+    Move { x: f32, y: f32 },
+    /// 0 is left, 1 middle, 2 right.
+    Button { which: u64, on: bool },
+    /// Another window took the keyboard.
+    Lost,
+}
+
+pub struct Window {
+    pub w: u64 = 1280
+    pub h: u64 = 720
+    pub news: Vec<Happening> = []
+    /// Closed by the player or the system.
+    pub gone: bool = false
+    pub full: bool = false
+    /// Keys down now, a bit for each `Act`: systems repeat a held key, the game must not.
+    held: u32 = 0
+    hidden: bool = false
+    x: X11 = X11 {}
+    n: Win32 = Win32 {}
+    m: AppKit = AppKit {}
+}
+
+pub fn Window.key(mut w: Window, act: Act, on: bool) {
+    if act == .None { return }
+    let bit = 1u32 << (act.bit())
+    if on == (w.held & bit != 0) { return }
+    w.held = w.held ^ bit
+    w.news.push(.Key { act, on })
+}
+
+pub fn Window.lose(mut w: Window) {
+    w.held = 0
+    w.news.push(.Lost)
+}
+
+/// Opens the window. The reason, in words for the player, when there is no way to.
+pub fn Window.open(title: str, full: bool) -> Result<Window, str> needs { std.os.Libc, Shared, User, Mac, std.sys.Env, std.sys.Fs } {
+    let w = Window { full }
+    let trouble: Option<str> = match std.os.target() {
+        .Linux => x11_open(mut w, title),
+        .Windows => win32_open(mut w, title),
+        .MacOs => appkit_open(mut w, title),
+        _ => .Some("this system has no windows"),
+    }
+    match move trouble {
+        .Some(why) => .Err(why),
+        .None => .Ok(w),
+    }
+}
+
+/// Gathers `news` until the clock says `due`.
+pub fn Window.wait(mut w: Window, due: u64) needs { std.os.Libc, Shared, User, Mac } {
+    match std.os.target() {
+        .Linux => x11_wait(mut w, due),
+        .Windows => win32_wait(mut w, due),
+        .MacOs => appkit_wait(mut w, due),
+        _ => (),
+    }
+}
+
+/// Shows a frame of `w.w` x `w.h` pixels. One of another size is a leftover from before a resize.
+pub fn Window.show(mut w: Window, px: [u32], wide_: u64, high: u64) needs { std.os.Libc, Shared, User, Mac } {
+    if w.gone || wide_ * high == 0 || px.len() != wide_ * high { return }
+    match std.os.target() {
+        .Linux => x11_show(mut w, px, wide_, high),
+        .Windows => win32_show(mut w, px, wide_, high),
+        .MacOs => appkit_show(mut w, px, wide_, high),
+        _ => (),
+    }
+}
+
+/// Shows or hides the system's pointer over the window: the reticle replaces it in play.
+pub fn Window.pointer(mut w: Window, seen: bool) needs { std.os.Libc, Shared, User, Mac } {
+    if w.hidden != seen { return }
+    w.hidden = !seen
+    match std.os.target() {
+        .Linux => x11_pointer(mut w, seen),
+        .Windows => win32_pointer(mut w, seen),
+        .MacOs => appkit_pointer(mut w, seen),
+        _ => (),
+    }
+}
+
+pub fn Window.toggle_full(mut w: Window) needs { std.os.Libc, Shared, User, Mac } {
+    w.full = !w.full
+    match std.os.target() {
+        .Linux => x11_full(mut w),
+        .Windows => win32_full(mut w),
+        .MacOs => appkit_full(mut w),
+        _ => (),
+    }
+}
+
+pub fn Window.close(mut w: Window) needs { std.os.Libc, Shared, User, Mac } {
+    match std.os.target() {
+        .Linux => x11_close(mut w),
+        .Windows => win32_close(mut w),
+        .MacOs => appkit_close(mut w),
+        _ => (),
+    }
+    w.gone = true
+}
+
+/// The icon: a drop of blood, `n` pixels square, 0xAARRGGBB.
+pub fn drop_icon(n: u64) -> Vec<u32> {
+    let out: Vec<u32> = Vec.with_capacity(n * n)
+    let size = n.to_f32()
+    for j in 0..n {
+        for i in 0..n {
+            let x = (i.to_f32() + 0.5) / size * 2.0 - 1.0
+            let y = (j.to_f32() + 0.5) / size * 2.0 - 1.0
+            // A circle low down, drawn up into a point.
+            let t = sat((0.28 - y) / 1.20)
+            let half = if y > 0.28 { (maxf(0.0, 0.36 - (y - 0.28) * (y - 0.28))).sqrt() } else { 0.6 * (1.0 - t).max(0.0).sqrt() * (1.0 - t * 0.55) }
+            let a = sat((half - x.abs()) * size * 0.5 + 0.5)
+            let shine = sat(1.0 - ((x + 0.22) * (x + 0.22) + (y - 0.20) * (y - 0.20)) * 18.0)
+            let c = v3(0.55 + 0.35 * sat(0.6 - x) + shine * 0.3, 0.05 + shine * 0.7, 0.07 + shine * 0.6)
+            out.push(((a * 255.0).to_u32() << 24) | pack_rgb(c))
+        }
+    }
+    out
+}
+
+test "a held key speaks once, and losing the window lets go of it" {
+    let w = Window {}
+    w.key(.Fire, true)
+    w.key(.Fire, true)
+    assert w.news.len() == 1
+    w.lose()
+    w.key(.Fire, true)
+    assert w.news.len() == 3
+    w.key(.Fire, false)
+    w.key(.Fire, false)
+    assert w.news.len() == 4
+}

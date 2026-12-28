@@ -1,0 +1,516 @@
+/// The window on Linux, by speaking the X11 protocol itself down its socket. Every desktop answers
+/// it, Wayland ones through Xwayland, and nothing needs to be installed or linked. Frames go through
+/// memory shared with the server, or down the socket where that is refused.
+namespace sanguine
+
+pub struct X11 {
+    fd: i32 = -1
+    out: std.bytes.Bytes = std.bytes.Bytes.new()
+    /// Bytes from the server not yet understood.
+    mail: Vec<u8> = []
+    ids: u32 = 0
+    root: u32 = 0
+    win: u32 = 0
+    gc: u32 = 0
+    blank: u32 = 0
+    big: bool = false
+    shm: u8 = 0
+    shm_done: u8 = 0
+    /// Two shared frames, so one can be drawn while the server still reads the other.
+    segs: [Seg; 2] = [Seg {}, Seg {}]
+    turn: u64 = 0
+    syms: Vec<u32> = []
+    protocols: u32 = 0
+    delete: u32 = 0
+    state: u32 = 0
+    state_full: u32 = 0
+}
+
+@derive(Copy)
+priv struct Seg { id: u32 = 0, addr: u64 = 0, size: u64 = 0, busy: bool = false }
+
+pub extern service Shared {
+    fn shmget(key: i32, size: u64, flags: i32) -> i32 = "shmget"
+    fn shmat(id: i32, at: u64, flags: i32) -> u64 = "shmat"
+    fn shmdt(at: u64) -> i32 = "shmdt"
+    fn shmctl(id: i32, cmd: i32, buf: u64) -> i32 = "shmctl"
+    fn copy(to: u64, @ptr from: [u32], bytes: u64) -> u64 = "memcpy"
+}
+
+priv const EVENTS: u32 = 0x1 | 0x2 | 0x4 | 0x8 | 0x40 | 0x20000 | 0x200000
+
+@inline priv fn at16(b: [u8], i: u64) -> u64 { b[i].to_u64() | (b[i + 1].to_u64() << 8) }
+@inline priv fn at32(b: [u8], i: u64) -> u32 { (at16(b, i) | (at16(b, i + 2) << 16)).to_u32() }
+@inline priv fn pad4(n: u64) -> u64 { (n + 3) / 4 * 4 }
+
+priv fn X11.send(mut x: X11) -> bool needs { std.os.Libc } {
+    let ok = try {
+        std.os.write_raw_all(x.fd, x.out)?
+        true
+    } catch { std.os.Errno { .. } => false }
+    x.out.clear()
+    ok
+}
+
+/// Reads what has come. False when the server is gone.
+priv fn X11.hear(mut x: X11) -> bool needs { std.os.Libc } {
+    let buf: [u8; 16384] = [0; 16384]
+    try {
+        let n = std.os.Libc.read(x.fd, mut buf)?
+        if n <= 0 { return false }
+        for i in 0..n.to_u64() { x.mail.push(buf[i]) }
+        true
+    } catch { std.os.Errno { code } => code == 4 || code == 11 }
+}
+
+/// The first request bytes: opcode, a detail, and the length in words.
+priv fn X11.ask(mut x: X11, op: u8, detail: u8, words: u64) {
+    x.out.push_byte(op)
+    x.out.push_byte(detail)
+    x.out.push_u16_le(words.to_u16())
+}
+priv fn X11.put(mut x: X11, v: u32) { x.out.push_u32_le(v) }
+priv fn X11.pair(mut x: X11, a: u64, b: u64) {
+    x.out.push_u16_le(a.to_u16())
+    x.out.push_u16_le(b.to_u16())
+}
+priv fn X11.text(mut x: X11, s: str) {
+    x.out.push_str(s)
+    for _ in s.len()..pad4(s.len()) { x.out.push_byte(0) }
+}
+priv fn X11.fresh(mut x: X11) -> u32 {
+    x.ids += 1
+    x.ids
+}
+
+/// Sends the question asked and waits for its answer, dropping events: only used while opening.
+/// Empty when the server refuses it.
+priv fn X11.answer(mut x: X11) -> Vec<u8> needs { std.os.Libc } {
+    if !x.send() { return [] }
+    loop {
+        while x.mail.len() >= 32 {
+            let kind = x.mail[0]
+            let size: u64 = 32 + (if kind == 1 || kind == 35 { at32(x.mail, 4).to_u64() * 4 } else { 0 })
+            if x.mail.len() < size { break }
+            let one = x.mail.slice(0, size)
+            x.mail = x.mail.slice(size, x.mail.len())
+            if kind == 1 { return one }
+            if kind == 0 { return [] }
+        }
+        if !x.hear() { return [] }
+    }
+}
+
+priv fn X11.atom(mut x: X11, name: str) -> u32 needs { std.os.Libc } {
+    x.ask(16, 0, 2 + pad4(name.len()) / 4)
+    x.pair(name.len(), 0)
+    x.text(name)
+    let a = x.answer()
+    if a.len() < 32 { 0 } else { at32(a, 8) }
+}
+
+/// The major opcode and first event of an extension; zeros when it is missing.
+priv fn X11.extension(mut x: X11, name: str) -> (u8, u8) needs { std.os.Libc } {
+    x.ask(98, 0, 2 + pad4(name.len()) / 4)
+    x.pair(name.len(), 0)
+    x.text(name)
+    let a = x.answer()
+    if a.len() < 32 || a[8] == 0 { (0, 0) } else { (a[9], a[10]) }
+}
+
+/// Sets a property of 32-bit values.
+priv fn X11.words(mut x: X11, prop: u32, kind: u32, v: [u32]) {
+    x.ask(18, 0, 6 + v.len())
+    x.put(x.win)
+    x.put(prop)
+    x.put(kind)
+    x.put(32)
+    x.put(v.len().to_u32())
+    for k in v { x.put(k) }
+}
+
+priv fn X11.label(mut x: X11, prop: u32, kind: u32, s: str) {
+    x.ask(18, 0, 6 + pad4(s.len()) / 4)
+    x.put(x.win)
+    x.put(prop)
+    x.put(kind)
+    x.put(8)
+    x.put(s.len().to_u32())
+    x.text(s)
+}
+
+/// The secret that lets us in, from the file the desktop wrote it to.
+priv fn cookie(display: str) -> Vec<u8> needs { std.sys.Env, std.sys.Fs } {
+    let path = std.sys.Env.var("XAUTHORITY") ?? std.path.join(std.sys.Env.var("HOME") ?? "", ".Xauthority")
+    let b: Vec<u8> = try { std.sys.Fs.read(path)? } catch { std.sys.IoError { .. } => return [] }
+    let i: u64 = 0
+    let any: Vec<u8> = []
+    // Each entry: family, address, display number, method, secret; lengths are big-endian.
+    while i + 2 <= b.len() {
+        i += 2
+        let field: [(u64, u64); 4] = [(0, 0), (0, 0), (0, 0), (0, 0)]
+        for k in 0u64..4 {
+            if i + 2 > b.len() { return any }
+            let n = (b[i].to_u64() << 8) | b[i + 1].to_u64()
+            if i + 2 + n > b.len() { return any }
+            field[k] = (i + 2, n)
+            i += 2 + n
+        }
+        let (at, n) = field[1]
+        let (key, size) = field[3]
+        if size == 16 {
+            if b.slice(at, at + n) == std.bytes.of_str(display) { return b.slice(key, key + size) }
+            if any.len() == 0 { any = b.slice(key, key + size) }
+        }
+    }
+    any
+}
+
+pub fn x11_open(mut w: Window, title: str) -> Option<str> needs { std.os.Libc, Shared, std.sys.Env, std.sys.Fs } {
+    if !(std.os.target() is .Linux) { return .None }
+    w.x.open(title, w.full, mut w.w, mut w.h)
+}
+
+priv fn X11.open(mut x: X11, title: str, full: bool, mut wide_: u64, mut high: u64) -> Option<str> needs { std.os.Libc, std.sys.Env, std.sys.Fs } {
+    let name = std.sys.Env.var("DISPLAY") ?? ""
+    let colon = name.find(":") ?? 0
+    if name.len() < 2 { return .Some("no desktop to open a window on (DISPLAY is not set)") }
+    // ":1.0" is display 1, screen 0.
+    let dot = (name[colon..name.len()].find(".") ?? name.len() - colon) + colon
+    let number = name[colon + 1..dot].clone()
+    let fd = try { std.os.into_raw(std.os.unix_connect("/tmp/.X11-unix/X$number")?) } catch { std.os.Errno { .. } => return .Some("the desktop at DISPLAY=$name does not answer") }
+    x.fd = fd
+    let key = cookie(number)
+    x.out.push_str("l")
+    x.out.push_byte(0)
+    x.pair(11, 0)
+    let method = if key.len() > 0 { "MIT-MAGIC-COOKIE-1" } else { "" }
+    x.pair(method.len(), key.len())
+    x.out.push_u16_le(0)
+    x.text(method)
+    x.out.push_bytes(key)
+    if !x.send() { return .Some("the desktop hung up") }
+    while x.mail.len() < 8 || x.mail.len() < 8 + at16(x.mail, 6) * 4 { if !x.hear() { return .Some("the desktop hung up") } }
+    let hi = x.mail.slice(0, 8 + at16(x.mail, 6) * 4)
+    x.mail.clear()
+    if hi[0] != 1 { return .Some("the desktop refused the game") }
+    x.ids = at32(hi, 12)
+    // The first screen, and in it a way of seeing with eight bits to a colour.
+    let s = 40 + pad4(at16(hi, 24)) + hi[29].to_u64() * 8
+    x.root = at32(hi, s)
+    let (sw, sh) = (at16(hi, s + 20), at16(hi, s + 22))
+    let visual: u32 = 0
+    let at = s + 40
+    for _ in 0u64..hi[s + 39].to_u64() {
+        let count = at16(hi, at + 2)
+        for k in 0..count { if hi[at] == 24 && visual == 0 && hi[at + 8 + k * 24 + 4] == 4 && at32(hi, at + 8 + k * 24 + 8) == 0xff0000 { visual = at32(hi, at + 8 + k * 24) } }
+        at += 8 + count * 24
+    }
+    if visual == 0 { return .Some("the desktop has no 24-bit colour") }
+    if full {
+        wide_ = sw
+        high = sh
+    } else {
+        wide_ = std.num.min(sw * 3 / 4, 1600)
+        high = std.num.min(sh * 3 / 4, 900)
+    }
+
+    let map = x.fresh()
+    x.ask(78, 0, 4)
+    x.put(map)
+    x.put(x.root)
+    x.put(visual)
+    x.win = x.fresh()
+    x.ask(1, 24, 12)
+    x.put(x.win)
+    x.put(x.root)
+    x.pair(((sw - wide_) / 2), (sh - high) / 2)
+    x.pair(wide_, high)
+    x.pair(0, 1)
+    x.put(visual)
+    // Black behind, no border, what to be told about, our colours.
+    x.put(0x2 | 0x8 | 0x800 | 0x2000)
+    x.put(0)
+    x.put(0)
+    x.put(EVENTS)
+    x.put(map)
+    x.gc = x.fresh()
+    x.ask(55, 0, 4)
+    x.put(x.gc)
+    x.put(x.win)
+    x.put(0)
+
+    let utf8 = x.atom("UTF8_STRING")
+    x.protocols = x.atom("WM_PROTOCOLS")
+    x.delete = x.atom("WM_DELETE_WINDOW")
+    x.state = x.atom("_NET_WM_STATE")
+    x.state_full = x.atom("_NET_WM_STATE_FULLSCREEN")
+    let net_name = x.atom("_NET_WM_NAME")
+    let net_icon = x.atom("_NET_WM_ICON")
+    // 4 is ATOM, 6 CARDINAL, 31 STRING, 39 WM_NAME, 67 WM_CLASS.
+    x.words(x.protocols, 4, [x.delete])
+    x.label(39, 31, title)
+    x.label(net_name, utf8, title)
+    x.label(67, 31, "sanguine\0sanguine\0")
+    let icon: Vec<u32> = [48, 48]
+    for p in drop_icon(48) { icon.push(p) }
+    x.words(net_icon, 6, icon)
+    if full { x.words(x.state, 4, [x.state_full]) }
+
+    // Holding a key must not look like tapping it.
+    let (xkb, _) = x.extension("XKEYBOARD")
+    if xkb != 0 {
+        x.ask(xkb, 0, 2)
+        x.pair(1, 0)
+        let _ = x.answer()
+        x.ask(xkb, 21, 7)
+        x.pair(0x100, 0)
+        for v in [1u32, 1, 0, 0, 0] { x.put(v) }
+        let _ = x.answer()
+    }
+    // What is printed on each key.
+    let (first, last) = (hi[34], hi[35])
+    x.ask(101, 0, 2)
+    x.out.push_byte(first)
+    x.out.push_byte(last - first + 1)
+    x.out.push_u16_le(0)
+    let keys = x.answer()
+    x.syms = Vec.filled(256, 0u32)
+    if keys.len() > 32 {
+        let each = keys[1].to_u64()
+        for k in 0..(last - first).to_u64() + 1 { if 32 + k * each * 4 + 4 <= keys.len() { x.syms[first.to_u64() + k] = at32(keys, 32 + k * each * 4) } }
+    }
+    let (big, _) = x.extension("BIG-REQUESTS")
+    if big != 0 {
+        x.ask(big, 0, 1)
+        x.big = x.answer().len() > 0
+    }
+    let (shm, event) = x.extension("MIT-SHM")
+    x.shm = shm
+    x.shm_done = event
+
+    // An empty pointer, for when the reticle takes over.
+    let dot = x.fresh()
+    x.ask(53, 1, 4)
+    x.put(dot)
+    x.put(x.root)
+    x.pair(1, 1)
+    let wipe = x.fresh()
+    x.ask(55, 0, 5)
+    x.put(wipe)
+    x.put(dot)
+    x.put(4)
+    x.put(0)
+    x.ask(70, 0, 5)
+    x.put(dot)
+    x.put(wipe)
+    x.pair(0, 0)
+    x.pair(1, 1)
+    x.blank = x.fresh()
+    x.ask(94, 0, 8)
+    x.put(x.blank)
+    x.put(dot)
+    x.put(dot)
+    for _ in 0u64..4 { x.put(0) }
+
+    x.ask(8, 0, 2)
+    x.put(x.win)
+    if x.send() { .None } else { .Some("the desktop hung up") }
+}
+
+priv fn X11.act(x: X11, code: u8) -> Act {
+    match x.syms[code.to_u64()] {
+        'm' => return .Mute,
+        'p' => return .Pause,
+        '=' | '+' | 0xffab => return .Bigger,
+        '-' | 0xffad => return .Smaller,
+        _ => (),
+    }
+    match code {
+        25 | 111 => .Up,
+        38 | 113 => .Left,
+        39 | 116 => .Down,
+        40 | 114 => .Right,
+        65 => .Fire,
+        26 | 50 | 62 => .Surge,
+        41 => .Storm,
+        36 | 104 => .Enter,
+        9 => .Escape,
+        10 => .One,
+        11 => .Two,
+        12 => .Three,
+        95 => .Full,
+        _ => .None,
+    }
+}
+
+/// Reads one event off the front of the mail.
+priv fn Window.x11_event(mut w: Window, e: [u8]) {
+    let kind = e[0] & 127
+    if kind == w.x.shm_done && w.x.shm != 0 {
+        for k in 0u64..2 { if w.x.segs[k].id == at32(e, 12) { w.x.segs[k].busy = false } }
+        return
+    }
+    match kind {
+        2 | 3 => w.key(w.x.act(e[1]), kind == 2),
+        4 | 5 => {
+            // Wheel notches are buttons too, from 4 up.
+            if e[1] >= 1 && e[1] <= 3 {
+                w.news.push(.Move { x: at16(e, 24).to_u16().to_i16().to_f32(), y: at16(e, 26).to_u16().to_i16().to_f32() })
+                w.news.push(.Button { which: e[1].to_u64() - 1, on: kind == 4 })
+            }
+        }
+        6 => w.news.push(.Move { x: at16(e, 24).to_u16().to_i16().to_f32(), y: at16(e, 26).to_u16().to_i16().to_f32() }),
+        // Not when a grab merely passes through.
+        10 => { if e[8] == 0 || e[8] == 3 { w.lose() } }
+        17 => { w.gone = true }
+        22 => {
+            w.w = std.num.max(at16(e, 20), 1)
+            w.h = std.num.max(at16(e, 22), 1)
+        }
+        33 => { if at32(e, 8) == w.x.protocols && at32(e, 12) == w.x.delete { w.gone = true } }
+        _ => (),
+    }
+}
+
+priv fn Window.x11_read(mut w: Window) {
+    let at: u64 = 0
+    while at + 32 <= w.x.mail.len() {
+        let kind = w.x.mail[at]
+        let size: u64 = 32 + (if kind == 1 || kind & 127 == 35 { at32(w.x.mail, at + 4).to_u64() * 4 } else { 0 })
+        if at + size > w.x.mail.len() { break }
+        if kind > 1 {
+            let e = w.x.mail.slice(at, at + 32)
+            w.x11_event(e)
+        }
+        at += size
+    }
+    if at > 0 { w.x.mail = w.x.mail.slice(at, w.x.mail.len()) }
+}
+
+pub fn x11_wait(mut w: Window, due: u64) needs { std.os.Libc } {
+    if !(std.os.target() is .Linux) { return }
+    while !w.gone {
+        let now = std.perf.now_ns()
+        // Rounded down: better a little early than a frame late.
+        let ms = if now >= due { 0 } else { ((due - now) / 1_000_000).to_i32() }
+        let n = std.os.term_poll(w.x.fd, std.os.POLLIN, ms)
+        if n > 0 {
+            if !w.x.hear() { w.gone = true }
+            w.x11_read()
+        } else if ms == 0 { return }
+    }
+}
+
+/// Gives a frame its own shared memory of the right size. False when the server cannot see ours.
+priv fn X11.share(mut x: X11, k: u64, size: u64) -> bool needs { std.os.Libc, Shared } {
+    if x.segs[k].size >= size { return true }
+    if x.segs[k].addr != 0 {
+        x.ask(x.shm, 2, 2)
+        x.put(x.segs[k].id)
+        let _ = Shared.shmdt(x.segs[k].addr)
+        x.segs[k] = Seg {}
+    }
+    // Room to spare, so dragging a corner does not ask for new memory at every step.
+    let room = size + size / 4
+    let id = Shared.shmget(0, room, 0x380)
+    if id < 0 { return false }
+    let addr = Shared.shmat(id, 0, 0)
+    let seg = x.fresh()
+    x.ask(x.shm, 1, 4)
+    x.put(seg)
+    x.put(id.to_u32())
+    x.put(0)
+    // A question with a sure answer behind it: a refusal comes back first.
+    x.ask(43, 0, 1)
+    let ok = addr != std.u64.MAX && x.answer().len() > 0
+    // Freed by the system once both sides let go, even after a crash.
+    let _ = Shared.shmctl(id, 0, 0)
+    if !ok { return false }
+    x.segs[k] = Seg { id: seg, addr, size: room, busy: false }
+    true
+}
+
+pub fn x11_show(mut w: Window, px: [u32], wide_: u64, high: u64) needs { std.os.Libc, Shared } {
+    if !(std.os.target() is .Linux) { return }
+    if w.x.shm != 0 {
+        let k = w.x.turn
+        // The server gets a moment to finish with the frame before last.
+        let patience: u64 = 0
+        while w.x.segs[k].busy && !w.gone && patience < 25 {
+            if std.os.term_poll(w.x.fd, std.os.POLLIN, 4) > 0 {
+                if !w.x.hear() { w.gone = true }
+                w.x11_read()
+            }
+            patience += 1
+        }
+        if w.x.share(k, wide_ * high * 4) {
+            let _ = Shared.copy(w.x.segs[k].addr, px, wide_ * high * 4)
+            w.x.ask(w.x.shm, 3, 10)
+            w.x.put(w.x.win)
+            w.x.put(w.x.gc)
+            w.x.pair(wide_, high)
+            w.x.pair(0, 0)
+            w.x.pair(wide_, high)
+            w.x.pair(0, 0)
+            w.x.put(24 | (2 << 8) | (1 << 16))
+            w.x.put(w.x.segs[k].id)
+            w.x.put(0)
+            w.x.segs[k].busy = true
+            w.x.turn = 1 - k
+            if !w.x.send() { w.gone = true }
+            return
+        }
+        w.x.shm = 0
+    }
+    // Down the socket, in strips that fit one request.
+    let strip = std.num.max((if w.x.big { 1_000_000 } else { 60_000 }) / wide_, 1)
+    let y: u64 = 0
+    while y < high {
+        let n = std.num.min(strip, high - y)
+        w.x.out.push_byte(72)
+        w.x.out.push_byte(2)
+        if w.x.big {
+            w.x.out.push_u16_le(0)
+            w.x.put((7 + wide_ * n).to_u32())
+        } else { w.x.out.push_u16_le((6 + wide_ * n).to_u16()) }
+        w.x.put(w.x.win)
+        w.x.put(w.x.gc)
+        w.x.pair(wide_, n)
+        w.x.pair(0, y)
+        w.x.put(24 << 8)
+        for p in px[y * wide_..(y + n) * wide_] { w.x.put(p) }
+        y += n
+    }
+    if !w.x.send() { w.gone = true }
+}
+
+pub fn x11_pointer(mut w: Window, seen: bool) needs { std.os.Libc } {
+    if !(std.os.target() is .Linux) { return }
+    w.x.ask(2, 0, 4)
+    w.x.put(w.x.win)
+    w.x.put(0x4000)
+    w.x.put(if seen { 0 } else { w.x.blank })
+    let _ = w.x.send()
+}
+
+/// Asks the window manager; it answers by resizing us.
+pub fn x11_full(mut w: Window) needs { std.os.Libc } {
+    if !(std.os.target() is .Linux) { return }
+    w.x.ask(25, 0, 11)
+    w.x.put(w.x.root)
+    w.x.put(0x180000)
+    w.x.put(33 | (32 << 8))
+    w.x.put(w.x.win)
+    w.x.put(w.x.state)
+    w.x.put(if w.full { 1 } else { 0 })
+    w.x.put(w.x.state_full)
+    for v in [0u32, 1, 0] { w.x.put(v) }
+    let _ = w.x.send()
+}
+
+pub fn x11_close(mut w: Window) needs { std.os.Libc } {
+    if !(std.os.target() is .Linux) || w.x.fd < 0 { return }
+    std.os.close_quiet(std.os.from_raw(w.x.fd))
+    w.x.fd = -1
+}

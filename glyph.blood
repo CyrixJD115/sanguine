@@ -1,0 +1,92 @@
+/// Shape matching: every cell is sampled on a 2x4 grid, and the character whose ink best fits
+/// those eight brightnesses is drawn. Edges come out as / \ _ | and not as a blur of dots.
+namespace sanguine
+
+/// `best` answers for cells with an edge in them; `ramp` for smooth ones, by brightness alone,
+/// with four look-alikes a level so flat tissue never turns into stripes.
+pub struct GlyphLut { pub best: Vec<u8>, pub ramp: Vec<u8> }
+
+pub const RAMP_LEVELS: u64 = 48
+/// None of `- = < >`: fonts with ligatures fuse those with their neighbours into arrows.
+priv const SMOOTH_SET: str = " .,:;~+*?oczxsvnuaeiJCLTYXZS25#%&8B0GDQRNMW@$"
+/// Characters that carry an edge. Letters with odd tails are left out: they read as noise.
+priv const EDGE_SET: str = " .,:;'`\"^~_+*/\\|()[]!?iclrtvxzoLTJCYVXDPbdpq79#%&8@$"
+
+
+priv const INK_GAIN: f32 = 1.45
+
+/// Builds the lookup from eight 2-bit brightness levels to the best character.
+pub fn GlyphLut.build() -> GlyphLut {
+    let ink = measure_ink()
+    for i in 0u64..760 { ink[i] = minf(ink[i] * INK_GAIN, 1.0) }
+    let best: Vec<u8> = Vec.with_capacity(65536)
+    let want: [f32; 8] = [0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0]
+    for key in 0u64..65536 {
+        for j in 0u64..8 { want[j] = ((key >> (j * 2)) & 3).to_f32() / 3.0 }
+        let pick: u64 = 0
+        let low: f32 = 1000.0
+        for e in 0..EDGE_SET.len() {
+            let g = EDGE_SET.byte(e).to_u64() - 32
+            let err: f32 = 0.0
+            let sum: f32 = 0.0
+            for j in 0u64..8 {
+                let d = want[j] - ink[g * 8 + j]
+                err += d * d
+                sum += d
+            }
+            // Shape first, but keep the overall weight honest too.
+            err += sum * sum * 0.06
+            if err < low {
+                low = err
+                pick = g
+            }
+        }
+        best.push((pick + 32).to_u8())
+    }
+    let ramp: Vec<u8> = Vec.with_capacity(RAMP_LEVELS * 4)
+    let heavy: f32 = 0.0
+    let weight: Vec<f32> = []
+    for e in 0..SMOOTH_SET.len() {
+        let g = SMOOTH_SET.byte(e).to_u64() - 32
+        let sum: f32 = 0.0
+        for j in 0u64..8 { sum += ink[g * 8 + j] }
+        weight.push(sum)
+        heavy = maxf(heavy, sum)
+    }
+    for lv in 0..RAMP_LEVELS {
+        let goal = lv.to_f32() / (RAMP_LEVELS - 1).to_f32() * heavy
+        let used: u64 = 0
+        for _ in 0u64..4 {
+            let pick: u64 = 0
+            let low: f32 = 100000.0
+            for e in 0..SMOOTH_SET.len() {
+                let d = (weight[e] - goal).abs()
+                if d < low && (used >> e) & 1 == 0 {
+                    low = d
+                    pick = e
+                }
+            }
+            // Only close matches may stand in for one another.
+            if low > heavy * 0.05 && ramp.len() % 4 != 0 { ramp.push(ramp[lv * 4]) } else {
+                used = used | (1 << pick)
+                ramp.push(SMOOTH_SET.byte(pick))
+            }
+        }
+    }
+    GlyphLut { best, ramp }
+}
+
+test "flat cells match flat glyphs and edges match edge glyphs" {
+    let lut = GlyphLut.build()
+    assert lut.best[0] == ' '
+    let full = lut.best[65535]
+    assert full != ' '
+    // Only the bottom row lit: an underscore-like glyph.
+    assert lut.best[(3 << 12) | (3 << 14)] == '_'
+}
+
+test "the picture never uses characters that fonts fuse into arrows" {
+    let lut = GlyphLut.build()
+    for ch in lut.best { assert ch != '-' && ch != '=' && ch != '<' && ch != '>' }
+    for ch in lut.ramp { assert ch != '-' && ch != '=' && ch != '<' && ch != '>' }
+}

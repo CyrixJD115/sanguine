@@ -1,0 +1,203 @@
+/// The window on Windows, straight on user32 and gdi32. The system's own default window procedure
+/// does all the manners (moving, sizing, Alt-F4); the game only reads the messages passing by.
+namespace sanguine
+
+pub struct Win32 { wnd: u64 = 0, dc: u64 = 0, arrow: u64 = 0, focus: bool = true, seen: bool = true }
+
+@repr(C) @derive(Copy)
+pub struct WndClass { size: u32, style: u32, proc: std.ffi.CFn<fn(u64, u32, u64, u64) -> i64>, more: i32, extra: i32, inst: u64, icon: u64, cursor: u64, back: u64, menu: u64, name: u64, small: u64 }
+@repr(C) @derive(Copy)
+pub struct Msg { wnd: u64, id: u32, wp: u64, lp: u64, time: u32, x: i32, y: i32, more: u32 }
+@repr(C) @derive(Copy)
+pub struct WinRect { l: i32, t: i32, r: i32, b: i32 }
+@repr(C) @derive(Copy)
+pub struct DibHead { size: u32, w: i32, h: i32, planes: u16, bits: u16, pack: u32, bytes: u32, dx: i32, dy: i32, used: u32, key: u32 }
+
+pub extern service User {
+    fn module(name: u64) -> u64 = "GetModuleHandleW"
+    fn alloc(flags: u32, size: u64) -> u64 = "GlobalAlloc"
+    fn copy_text(to: u64, @ptr from: [u16]) -> u64 = "lstrcpyW"
+    fn aware(context: i64) -> i32 = "SetProcessDpiAwarenessContext"
+    fn period(ms: u32) -> u32 = "timeBeginPeriod"
+    @c_symbol("DefWindowProcW") fn manners() -> std.ffi.CFn<fn(u64, u32, u64, u64) -> i64>
+    fn enroll(class: WndClass) -> u16 = "RegisterClassExW"
+    fn create(ex: u32, class: u64, title: u64, style: u32, x: i32, y: i32, w: i32, h: i32, parent: u64, menu: u64, inst: u64, more: u64) -> u64 = "CreateWindowExW"
+    fn show(wnd: u64, how: i32) -> i32 = "ShowWindow"
+    fn front(wnd: u64) -> i32 = "SetForegroundWindow"
+    fn who_is_front() -> u64 = "GetForegroundWindow"
+    fn alive(wnd: u64) -> i32 = "IsWindow"
+    fn iconic(wnd: u64) -> i32 = "IsIconic"
+    fn destroy(wnd: u64) -> i32 = "DestroyWindow"
+    fn peek(mut m: Msg, wnd: u64, from: u32, to: u32, take: u32) -> i32 = "PeekMessageW"
+    fn dispatch(m: Msg) -> i64 = "DispatchMessageW"
+    fn nap(n: u32, handles: u64, all: i32, ms: u32, wake: u32) -> u32 = "MsgWaitForMultipleObjects"
+    fn inside(wnd: u64, mut r: WinRect) -> i32 = "GetClientRect"
+    fn style(wnd: u64, which: i32, v: i64) -> i64 = "SetWindowLongPtrW"
+    fn place(wnd: u64, after: i64, x: i32, y: i32, w: i32, h: i32, flags: u32) -> i32 = "SetWindowPos"
+    fn metric(which: i32) -> i32 = "GetSystemMetrics"
+    fn cursor(inst: u64, name: u64) -> u64 = "LoadCursorW"
+    fn set_cursor(c: u64) -> u64 = "SetCursor"
+    fn grab(wnd: u64) -> u64 = "SetCapture"
+    fn release() -> i32 = "ReleaseCapture"
+    fn dc(wnd: u64) -> u64 = "GetDC"
+    fn draw(dc: u64, x: i32, y: i32, w: u32, h: u32, sx: i32, sy: i32, first: u32, lines: u32, @ptr px: [u32], head: DibHead, use_: u32) -> i32 = "SetDIBitsToDevice"
+}
+
+priv const FRAMED: u32 = 0x10CF_0000
+priv const BARE: u32 = 0x9000_0000
+
+/// Text the system can read, kept for as long as the program runs.
+priv fn wide_text(s: str) -> u64 needs { User } {
+    let units: Vec<u16> = []
+    // Everything the game says to Windows is plain English.
+    for ch in s.chars() { units.push(ch.to_u16()) }
+    units.push(0)
+    let at = User.alloc(0x40, units.len() * 2)
+    let _ = User.copy_text(at, units)
+    at
+}
+
+pub fn win32_open(mut w: Window, title: str) -> Option<str> needs { User } {
+    if !(std.os.target() is .Windows) { return .None }
+    // Real pixels, not ones stretched by the display's scale.
+    let _ = User.aware(-4)
+    let _ = User.period(1)
+    let inst = User.module(0)
+    let name = wide_text("SanguineWindow")
+    w.n.arrow = User.cursor(0, 32512)
+    let class = WndClass { size: 80, style: 0x20, proc: User.manners(), more: 0, extra: 0, inst, icon: 0, cursor: 0, back: 0, menu: 0, name, small: 0 }
+    if User.enroll(class) == 0 { return .Some("Windows refused the window class") }
+    let sw = User.metric(0)
+    let sh = User.metric(1)
+    let ww = if w.full { sw } else { std.num.min(sw * 3 / 4, 1600) }
+    let wh = if w.full { sh } else { std.num.min(sh * 3 / 4, 900) }
+    w.n.wnd = User.create(0, name, wide_text(title), if w.full { BARE } else { FRAMED }, (sw - ww) / 2, (sh - wh) / 2, ww, wh, 0, 0, inst, 0)
+    if w.n.wnd == 0 { return .Some("Windows refused the window") }
+    w.n.dc = User.dc(w.n.wnd)
+    let _ = User.show(w.n.wnd, 5)
+    let _ = User.front(w.n.wnd)
+    let _ = User.set_cursor(w.n.arrow)
+    w.win32_size()
+    .None
+}
+
+priv fn Window.win32_size(mut w: Window) needs { User } {
+    let r = WinRect { l: 0, t: 0, r: 0, b: 0 }
+    if User.inside(w.n.wnd, mut r) != 0 && r.r > 0 && r.b > 0 {
+        w.w = r.r.to_u64()
+        w.h = r.b.to_u64()
+    }
+}
+
+priv fn win32_act(vk: u64, scan: u64, far: bool) -> Act {
+    match vk {
+        0x4d => return .Mute,
+        0x50 => return .Pause,
+        0xbb | 0x6b => return .Bigger,
+        0xbd | 0x6d => return .Smaller,
+        0x7a => return .Full,
+        _ => (),
+    }
+    if far {
+        return match scan {
+            0x48 => .Up,
+            0x4b => .Left,
+            0x50 => .Down,
+            0x4d => .Right,
+            0x1c => .Enter,
+            _ => .None,
+        }
+    }
+    match scan {
+        0x11 => .Up,
+        0x1e => .Left,
+        0x1f => .Down,
+        0x20 => .Right,
+        0x39 => .Fire,
+        0x12 | 0x2a | 0x36 => .Surge,
+        0x21 => .Storm,
+        0x1c => .Enter,
+        0x01 => .Escape,
+        0x02 => .One,
+        0x03 => .Two,
+        0x04 => .Three,
+        _ => .None,
+    }
+}
+
+priv fn Window.win32_hear(mut w: Window, m: Msg) needs { User } {
+    let px = (m.lp & 0xffff).to_u16().to_i16().to_f32()
+    let py = ((m.lp >> 16) & 0xffff).to_u16().to_i16().to_f32()
+    match m.id {
+        // Keys, and keys pressed with Alt.
+        0x100 | 0x101 | 0x104 | 0x105 => w.key(win32_act(m.wp, (m.lp >> 16) & 255, (m.lp >> 24) & 1 == 1), m.id & 1 == 0),
+        0x200 => {
+            w.news.push(.Move { x: px, y: py })
+            // The pointer belongs to the frame while it is on the frame.
+            let _ = User.set_cursor(if w.n.seen { w.n.arrow } else { 0 })
+        }
+        0x201 | 0x204 | 0x207 | 0x203 | 0x206 | 0x209 => {
+            let _ = User.grab(w.n.wnd)
+            w.news.push(.Move { x: px, y: py })
+            w.news.push(.Button { which: if m.id is 0x201 | 0x203 { 0 } else if m.id is 0x207 | 0x209 { 1 } else { 2 }, on: true })
+        }
+        0x202 | 0x205 | 0x208 => {
+            let _ = User.release()
+            w.news.push(.Button { which: if m.id == 0x202 { 0 } else if m.id == 0x208 { 1 } else { 2 }, on: false })
+        }
+        0x12 => { w.gone = true }
+        _ => (),
+    }
+}
+
+pub fn win32_wait(mut w: Window, due: u64) needs { User } {
+    if !(std.os.target() is .Windows) { return }
+    loop {
+        let m = Msg { wnd: 0, id: 0, wp: 0, lp: 0, time: 0, x: 0, y: 0, more: 0 }
+        while User.peek(mut m, 0, 0, 0, 1) != 0 {
+            w.win32_hear(m)
+            let _ = User.dispatch(m)
+        }
+        if User.alive(w.n.wnd) == 0 { w.gone = true }
+        if w.gone { return }
+        let front = User.who_is_front() == w.n.wnd
+        if w.n.focus && !front { w.lose() }
+        w.n.focus = front
+        w.win32_size()
+        let now = std.perf.now_ns()
+        if now >= due { return }
+        // Sleeping is only good to a millisecond, so the last one is spent looking.
+        let ms = (due - now) / 1_000_000
+        let _ = User.nap(0, 0, 0, if ms > 1 { (ms - 1).to_u32() } else { 0 }, 0x4ff)
+    }
+}
+
+pub fn win32_show(mut w: Window, px: [u32], wide_: u64, high: u64) needs { User } {
+    if !(std.os.target() is .Windows) { return }
+    if User.iconic(w.n.wnd) != 0 { return }
+    // A height below zero means the first line is the top one.
+    let head = DibHead { size: 40, w: wide_.to_i32(), h: -(high.to_i32()), planes: 1, bits: 32, pack: 0, bytes: 0, dx: 0, dy: 0, used: 0, key: 0 }
+    let _ = User.draw(w.n.dc, 0, 0, wide_.to_u32(), high.to_u32(), 0, 0, 0, high.to_u32(), px, head, 0)
+}
+
+pub fn win32_pointer(mut w: Window, seen: bool) needs { User } {
+    if !(std.os.target() is .Windows) { return }
+    w.n.seen = seen
+    let _ = User.set_cursor(if seen { w.n.arrow } else { 0 })
+}
+
+pub fn win32_full(mut w: Window) needs { User } {
+    if !(std.os.target() is .Windows) { return }
+    let sw = User.metric(0)
+    let sh = User.metric(1)
+    let _ = User.style(w.n.wnd, -16, (if w.full { BARE } else { FRAMED }).to_i64())
+    let ww = if w.full { sw } else { std.num.min(sw * 3 / 4, 1600) }
+    let wh = if w.full { sh } else { std.num.min(sh * 3 / 4, 900) }
+    let _ = User.place(w.n.wnd, 0, (sw - ww) / 2, (sh - wh) / 2, ww, wh, 0x60)
+}
+
+pub fn win32_close(mut w: Window) needs { User } {
+    if !(std.os.target() is .Windows) || w.n.wnd == 0 { return }
+    let _ = User.destroy(w.n.wnd)
+    w.n.wnd = 0
+}

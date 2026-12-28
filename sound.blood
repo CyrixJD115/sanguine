@@ -1,0 +1,329 @@
+/// Every sound is computed here, sample by sample: the heartbeat, a bass line that walks with it,
+/// and wet little noises. It runs beside the game and never makes it wait.
+namespace sanguine
+
+pub const RATE: f32 = 44100.0
+
+@derive(Copy)
+pub struct Cue { pub sound: Sound, pub pitch: f32, pub gain: f32, pub quit: bool = false, pub mute: bool = false }
+
+@derive(Copy)
+pub struct Voice { pub sound: Sound, pub t: f32, pub pitch: f32, pub gain: f32, pub seed: u32, pub lp: f32 }
+
+/// How long each sound rings, in seconds.
+pub fn length_of(s: Sound) -> f32 {
+    match s {
+        .Lub => 0.42,
+        .Dub => 0.30,
+        .Shot => 0.09,
+        .Crit => 0.34,
+        .Sip => 0.16,
+        .Hit => 0.10,
+        .Burst => 0.42,
+        .Kill => 0.30,
+        .Hurt => 0.55,
+        .Shield => 0.60,
+        .Surge => 0.60,
+        .Storm => 1.60,
+        .Gate => 0.50,
+        .Seal => 0.70,
+        .Pick => 0.45,
+        .Clang => 0.22,
+        .Boss => 0.90,
+        .Win => 4.00,
+        .Flat => 3.20,
+    }
+}
+
+@inline priv fn wave(cycles: f32) -> f32 { ((cycles - cycles.floor()) * TAU).sin() }
+@inline priv fn fall(t: f32, k: f32) -> f32 { (-t * k).exp() }
+
+/// One sample of a voice. `noise` is fresh in -1..1.
+pub fn Voice.sample(mut v: Voice, noise: f32) -> f32 {
+    let t = v.t
+    let len = length_of(v.sound)
+    let out: f32 = match v.sound {
+        // A chest, not a drum: a falling sine under a soft thud, and the bass note of the bar.
+        .Lub => wave(34.0 * t + 1.9 * (1.0 - fall(t, 24.0))) * fall(t, 9.0) * 1.25 + wave(v.pitch * t) * fall(t, 5.0) * 0.30 + wave(v.pitch * 2.0 * t) * fall(t, 8.0) * 0.10
+        .Dub => wave(46.0 * t + 1.3 * (1.0 - fall(t, 30.0))) * fall(t, 14.0) * 0.80 + wave(v.pitch * 4.0 * t) * fall(t, 11.0) * 0.07
+        .Shot => (wave(780.0 * t - 2600.0 * t * t) * 0.5 + noise * 0.25) * fall(t, 42.0) * 0.42
+        .Crit => (wave(v.pitch * 8.0 * t) + wave(v.pitch * 12.0 * t) * 0.7 + wave(v.pitch * 16.0 * t) * 0.4) * fall(t, 11.0) * 0.30 + noise * fall(t, 60.0) * 0.4
+        .Sip => wave(v.pitch * t * (1.0 + 2.2 * t)) * fall(t, 20.0) * smooth(0.0, 0.006, t) * 0.32
+        .Hit => (wave(170.0 * t) * 0.6 + noise * 0.4) * fall(t, 38.0) * 0.40
+        .Burst => {
+            // Tissue giving way: a low gulp under a wet tear.
+            v.lp += (noise - v.lp) * (0.22 * fall(t, 8.0) + 0.03)
+            (wave(70.0 * t + 150.0 * t * t) * 0.7 + v.lp * 1.1) * smooth(0.0, 0.02, t) * fall(t, 8.0) * 0.55
+        }
+        .Kill => {
+            v.lp += (noise - v.lp) * (0.30 * fall(t, 9.0) + 0.02)
+            (v.lp * 1.5 + wave(210.0 * t - 260.0 * t * t) * 0.5) * fall(t, 10.0) * 0.62
+        }
+        .Hurt => {
+            v.lp += (noise - v.lp) * 0.09
+            let growl = clampf(wave(88.0 * t - 40.0 * t * t) * 3.0, -1.0, 1.0)
+            (growl * 0.5 + v.lp * 1.6) * fall(t, 5.0) * 0.72
+        }
+        .Shield => (wave(880.0 * t) + wave(1321.0 * t) * 0.6 + wave(2217.0 * t) * 0.25) * fall(t, 6.0) * 0.22
+        .Surge => {
+            v.lp += (noise - v.lp) * (0.04 + 0.30 * smooth(0.0, 0.16, t) * fall(t, 4.0))
+            v.lp * smooth(0.0, 0.05, t) * fall(t, 4.5) * 1.25 + wave(60.0 * t + 90.0 * t * t) * fall(t, 6.0) * 0.4
+        }
+        .Storm => {
+            v.lp += (noise - v.lp) * (0.02 + 0.22 * fall(t, 2.4))
+            wave(29.0 * t + 3.2 * (1.0 - fall(t, 8.0))) * fall(t, 2.2) * 1.1 + v.lp * fall(t, 2.4) * 1.2 + wave(v.pitch * 8.0 * t) * fall(t, 3.0) * 0.12
+        }
+        .Gate => {
+            v.lp += (noise - v.lp) * 0.35
+            let rip = if wave(46.0 * t) > 0.0 { 1.0 } else { 0.25 }
+            v.lp * rip * fall(t, 6.0) * 0.95
+        }
+        .Seal => (wave(392.0 * t) + wave(494.0 * t) * smooth(0.06, 0.09, t) + wave(587.0 * t) * smooth(0.13, 0.16, t)) * fall(t, 4.5) * 0.20
+        .Pick => (wave(523.0 * t) * fall(t, 12.0) + wave(784.0 * t) * smooth(0.09, 0.10, t) * fall(maxf(t - 0.09, 0.0), 10.0)) * 0.24
+        .Clang => (wave(1180.0 * t) + wave(1873.0 * t) * 0.7 + wave(2711.0 * t) * 0.4) * fall(t, 24.0) * 0.16
+        .Boss => {
+            v.lp += (noise - v.lp) * 0.05
+            clampf(wave(41.0 * t + 0.6 * wave(7.0 * t)) * 2.4, -1.0, 1.0) * smooth(0.0, 0.15, t) * smooth(0.9, 0.3, t) * 0.42 + v.lp * smooth(0.0, 0.2, t) * smooth(0.9, 0.4, t) * 1.6
+        }
+        .Win => {
+            // A plain major chord, opening one voice at a time.
+            let a = wave(130.8 * t) * 0.8 + wave(196.0 * t) * smooth(0.25, 0.45, t) + wave(329.6 * t) * smooth(0.55, 0.8, t)
+            (a + wave(523.3 * t) * 0.8 * smooth(0.9, 1.2, t) + wave(784.0 * t) * 0.4 * smooth(1.3, 1.7, t)) * smooth(0.0, 0.05, t) * smooth(4.0, 1.8, t) * 0.17
+        }
+        .Flat => wave(880.0 * t) * smooth(0.0, 0.03, t) * smooth(3.2, 2.2, t) * 0.13
+    }
+    v.t += 1.0 / RATE
+    out * v.gain * smooth(len, len * 0.9, t)
+}
+
+/// Bass notes under the beat, four bars of a slow minor walk.
+priv const WALK: [f32; 16] = [55.0, 55.0, 55.0, 65.4, 49.0, 49.0, 49.0, 55.0, 43.65, 43.65, 43.65, 49.0, 51.9, 51.9, 65.4, 61.7]
+priv const SCALE: [f32; 8] = [440.0, 523.3, 587.3, 659.3, 784.0, 880.0, 1046.5, 1174.7]
+
+/// Chooses the pitch for a sound from where the music and the chain are.
+pub fn cue_for(s: Sound, beats: u64, combo: u64) -> Cue {
+    let bass = WALK[beats % 16]
+    let pitch: f32 = match s {
+        .Sip => SCALE[std.num.min(combo / 3, 7)],
+        .Shot | .Hit | .Kill => 1.0,
+        _ => bass,
+    }
+    Cue { sound: s, pitch, gain: 1.0 }
+}
+
+pub struct Mixer { pub voices: Vec<Voice>, pub seed: u32, pub flow: f32, pub flow2: f32, pub swell: f32, pub muted: bool, pub level: f32 }
+pub fn Mixer.new() -> Mixer { Mixer { voices: [], seed: 7, flow: 0.0, flow2: 0.0, swell: 0.0, muted: false, level: 0.0 } }
+
+pub fn Mixer.play(mut m: Mixer, c: Cue) {
+    if c.mute {
+        m.muted = !m.muted
+        return
+    }
+    if c.sound == .Lub { m.swell = 1.0 }
+    if m.voices.len() > 26 { return }
+    m.seed = m.seed.wrapping_add(7919)
+    m.voices.push(Voice { sound: c.sound, t: 0.0, pitch: c.pitch, gain: c.gain, seed: m.seed, lp: 0.0 })
+}
+
+/// Mixes `n` stereo frames of 16-bit sound onto the end of `out`.
+@overflow(wrap)
+pub fn Mixer.mix(mut m: Mixer, n: u64, mut out: std.bytes.Bytes) {
+    for _ in 0..n {
+        m.seed = m.seed * 1664525 + 1013904223
+        let noise = (m.seed >> 8).to_f32() / 8388608.0 - 1.0
+        // Blood rushing past, swelling after each beat.
+        m.swell *= 0.99993
+        m.flow += (noise - m.flow) * 0.018
+        m.flow2 += (m.flow - m.flow2) * 0.05
+        let sum = (m.flow2 * 1.6) * (0.16 + 0.55 * m.swell)
+        for v in mut m.voices { sum += v.sample(noise) }
+        m.level += ((if m.muted { 0.0 } else { 0.72 }) - m.level) * 0.001
+        let x = sum * m.level
+        // Soft clip: loud moments thicken instead of cracking.
+        let y = x / (1.0 + x.abs() * 0.55)
+        let s = (clampf(y, -1.0, 1.0) * 32000.0).to_i16().to_u16()
+        out.push_u16_le(s)
+        out.push_u16_le(s)
+    }
+    m.voices.retain { v => v.t < length_of(v.sound) }
+}
+
+/// Plays cues until told to stop, by whatever way this system takes sound.
+pub fn sound_task(cues: std.sync.Channel<Cue>) needs { std.sys.Process, std.tasks.Tasks, Wave, Mac, std.Unsafe } {
+    match std.os.target() {
+        .Windows => sound_win(cues),
+        .MacOs => sound_mac(cues),
+        _ => sound_pipe(cues),
+    }
+}
+
+/// Takes in what is asked. False when it is to stop.
+priv fn Mixer.obey(mut m: Mixer, cues: std.sync.Channel<Cue>) -> bool {
+    while cues.try_recv() is .Ok(c) {
+        if c.quit { return false }
+        m.play(c)
+    }
+    true
+}
+
+/// Sound is made in pieces this many samples long, and a few of them wait their turn.
+priv const PIECE: u64 = 882
+priv const WAITING: u64 = 4
+
+@repr(C) @derive(Copy)
+pub struct WaveKind { tag: u16, ways: u16, rate: u32, bytes: u32, align: u16, bits: u16, more: u16 }
+@repr(C) @derive(Copy)
+pub struct WaveHead { data: u64, len: u32, done: u32, user: u64, flags: u32, loops: u32, next: u64, own: u64 }
+/// A place for the system to put one address.
+@repr(C) @derive(Copy)
+pub struct Slot { v: u64 }
+
+/// winmm, the oldest way to play sound on Windows and still there on every one.
+pub shareable extern service Wave {
+    fn open(mut out: Slot, id: u32, kind: WaveKind, back: u64, inst: u64, flags: u32) -> u32 = "waveOutOpen"
+    fn ready(out: u64, head: u64, size: u32) -> u32 = "waveOutPrepareHeader"
+    fn play(out: u64, head: u64, size: u32) -> u32 = "waveOutWrite"
+    fn reset(out: u64) -> u32 = "waveOutReset"
+    fn close(out: u64) -> u32 = "waveOutClose"
+    fn room(flags: u32, size: u64) -> u64 = "GlobalAlloc"
+}
+
+/// Copies a mixed piece to where the system will read it.
+priv fn lay_piece(m: [u8], to: u64) needs { std.Unsafe } {
+    let p = std.ffi.MutPtr.from_raw<u8>(to)
+    for i in 0..m.len() { p.write_at(i, m[i]) }
+}
+
+priv fn sound_win(cues: std.sync.Channel<Cue>) needs { Wave, std.tasks.Tasks, std.Unsafe } {
+    if !(std.os.target() is .Windows) { return }
+    let out = Slot { v: 0 }
+    // -1 is whichever device the player chose.
+    if Wave.open(mut out, 0xffff_ffff, WaveKind { tag: 1, ways: 2, rate: 44100, bytes: 176400, align: 4, bits: 16, more: 0 }, 0, 0, 0) != 0 { return }
+    let m = Mixer.new()
+    let buf = std.bytes.Bytes.with_capacity(PIECE * 4)
+    let heads: [u64; 4] = [0, 0, 0, 0]
+    for i in 0..WAITING {
+        heads[i] = Wave.room(0x40, 48 + PIECE * 4)
+        std.ffi.MutPtr.from_raw<WaveHead>(heads[i]).write(WaveHead { data: heads[i] + 48, len: (PIECE * 4).to_u32(), done: 0, user: 0, flags: 0, loops: 0, next: 0, own: 0 })
+        let _ = Wave.ready(out.v, heads[i], 48)
+    }
+    while m.obey(cues) {
+        for i in 0..WAITING {
+            // Bit 4: still waiting to be played.
+            if std.ffi.MutPtr.from_raw<WaveHead>(heads[i]).read().flags & 16 != 0 { continue }
+            buf.clear()
+            m.mix(PIECE, mut buf)
+            lay_piece(buf, heads[i] + 48)
+            let _ = Wave.play(out.v, heads[i], 48)
+        }
+        try { std.tasks.sleep(std.time.millis(4))? } catch { std.tasks.Cancelled { .. } => break }
+    }
+    let _ = Wave.reset(out.v)
+    let _ = Wave.close(out.v)
+}
+
+/// How Core Audio is told what the samples are.
+@repr(C) @derive(Copy)
+pub struct MacSound { rate: f64, kind: u32, flags: u32, packet: u32, each: u32, frame: u32, ways: u32, bits: u32, more: u32 }
+
+/// Core Audio calls this on a thread of its own when a piece has been played; it only counts.
+@c_fn("sanguine_piece_done")
+fn piece_done(count: u64, _queue: u64, _piece: u64) {
+    provide { std.Unsafe } {
+        let p = std.ffi.MutPtr.from_raw<u64>(count)
+        p.write(p.read() + 1)
+    }
+}
+
+priv fn sound_mac(cues: std.sync.Channel<Cue>) needs { Mac, std.tasks.Tasks, std.Unsafe } {
+    if !(std.os.target() is .MacOs) { return }
+    let kit = Mac.dlopen(c"/System/Library/Frameworks/AudioToolbox.framework/AudioToolbox", 9)
+    if kit == 0 { return }
+    let count = Mac.one(Mac.dlsym(kit, c"malloc"), 8)
+    std.ffi.MutPtr.from_raw<u64>(count).write(0)
+    // 'lpcm', whole signed samples packed together.
+    let kind = MacSound { rate: 44100.0, kind: 0x6c70_636d, flags: 12, packet: 4, each: 1, frame: 4, ways: 2, bits: 16, more: 0 }
+    let queue = Slot { v: 0 }
+    if Mac.queue_open(Mac.dlsym(kit, c"AudioQueueNewOutput"), kind, Mac.piece_done(), count, 0, 0, 0, mut queue) != 0 { return }
+    let give = Mac.dlsym(kit, c"AudioQueueEnqueueBuffer")
+    let m = Mixer.new()
+    let buf = std.bytes.Bytes.with_capacity(PIECE * 4)
+    let pieces: [u64; 4] = [0, 0, 0, 0]
+    for i in 0..WAITING {
+        let one = Slot { v: 0 }
+        if Mac.queue_room(Mac.dlsym(kit, c"AudioQueueAllocateBuffer"), queue.v, (PIECE * 4).to_u32(), mut one) != 0 { return }
+        pieces[i] = one.v
+    }
+    let given: u64 = 0
+    while m.obey(cues) {
+        // Pieces come back in the order they went.
+        while given < std.ffi.MutPtr.from_raw<u64>(count).read() + WAITING {
+            let piece = pieces[given % WAITING]
+            buf.clear()
+            m.mix(PIECE, mut buf)
+            lay_piece(buf, std.ffi.MutPtr.from_raw<u64>(piece + 8).read())
+            std.ffi.MutPtr.from_raw<u32>(piece + 16).write((PIECE * 4).to_u32())
+            let _ = Mac.queue_give(give, queue.v, piece, 0, 0)
+            given += 1
+            if given == WAITING { let _ = Mac.queue_start(Mac.dlsym(kit, c"AudioQueueStart"), queue.v, 0) }
+        }
+        try { std.tasks.sleep(std.time.millis(4))? } catch { std.tasks.Cancelled { .. } => break }
+    }
+    let _ = Mac.queue_end(Mac.dlsym(kit, c"AudioQueueDispose"), queue.v, 1)
+}
+
+/// On Linux a player of the desktop's own listens at the end of a pipe.
+priv fn sound_pipe(cues: std.sync.Channel<Cue>) needs { std.sys.Process, std.tasks.Tasks } {
+    let players: [(str, str); 3] = [
+        ("pacat", "--playback --raw --format=s16le --rate=44100 --channels=2 --latency-msec=40 --client-name=sanguine"),
+        ("pw-cat", "-p --raw --format s16 --rate 44100 --channels 2 --latency 40ms -"),
+        ("aplay", "-q -t raw -f S16_LE -r 44100 -c 2 -B 60000"),
+    ]
+    for i in 0u64..3 {
+        let cmd = std.sys.command(players[i].0)
+        for a in players[i].1.split(" ") { cmd.args.push(a.clone()) }
+        cmd.stdout = .Null
+        cmd.stderr = .Null
+        let ran = try {
+            let pipe = std.sys.spawn_stdin(cmd)?
+            let ok = try {
+                feed(mut pipe, cues)?
+                true
+            } catch { std.sys.IoError { .. } => false }
+            std.sys.PipeChild.abort(move pipe)
+            ok
+        } catch { std.sys.IoError { .. } => false }
+        if ran { return }
+    }
+}
+
+priv fn feed(mut pipe: std.sys.PipeChild, cues: std.sync.Channel<Cue>) needs { std.sys.Process, std.tasks.Tasks } fails { std.sys.IoError } {
+    let m = Mixer.new()
+    let buf = std.bytes.Bytes.with_capacity(16384)
+    let start = std.perf.now_ns()
+    let done: u64 = 0
+    loop {
+        if !m.obey(cues) { return }
+        let due = (std.perf.now_ns() - start) * 441 / 10_000_000 + 2400
+        if due > done {
+            let n = std.num.min(due - done, 4096)
+            buf.clear()
+            m.mix(n, mut buf)
+            pipe.write_all(buf)?
+            // After a stall, skip ahead instead of playing late.
+            done = if due - done > 8192 { due } else { done + n }
+        }
+        try { std.tasks.sleep(std.time.millis(5))? } catch { std.tasks.Cancelled { .. } => return }
+    }
+}
+
+test "the mixer makes sound, and silence after it" {
+    let m = Mixer.new()
+    let out = std.bytes.Bytes.new()
+    m.play(cue_for(.Lub, 0, 0))
+    m.mix(4410, mut out)
+    assert out.len() == 17640
+    assert m.voices.len() == 1
+    m.mix(44100, mut out)
+    assert m.voices.len() == 0
+}

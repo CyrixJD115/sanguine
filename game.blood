@@ -1,0 +1,1505 @@
+/// The rules. One goal: reach the heart before it stops.
+///
+/// Life is the oxygen the heart has left, and it is always running out. Red cells bring it back.
+/// Everything is stronger when you act on the beat.
+namespace sanguine
+
+@derive(Copy, Eq, Show)
+pub enum Phase { Title, Play, Mutate, Dying, Dead, Won }
+
+@derive(Copy, Eq, Show)
+pub enum Sound { Lub, Dub, Shot, Crit, Sip, Hit, Kill, Hurt, Shield, Surge, Storm, Gate, Seal, Pick, Clang, Boss, Win, Flat, Burst }
+
+/// What the player asked for this step. Aim is in half-screen-heights from the middle, y up.
+@derive(Copy, Default)
+pub struct Input {
+    pub ax: f32 = 0.0
+    pub ay: f32 = 0.0
+    pub fire: bool = false
+    pub fire_hit: bool = false
+    pub surge_hit: bool = false
+    pub storm_hit: bool = false
+    pub choose: u64 = 0
+}
+
+/// A droplet or mote. `drag` slows it, `size` is in world units.
+@derive(Copy)
+pub struct Spark { pub s: f32, pub u: f32, pub v: f32, pub vs: f32, pub vu: f32, pub vv: f32, pub age: f32, pub life: f32, pub size: f32, pub c: V3 }
+
+pub struct Pop { pub s: f32, pub u: f32, pub v: f32, pub age: f32, pub text: str, pub c: V3 }
+
+pub const MUTATIONS: u64 = 8
+
+pub fn mutation_name(i: u64) -> str {
+    match i {
+        0 => "TWIN ANTIBODIES",
+        1 => "IRON HUNGER",
+        2 => "PACEMAKER",
+        3 => "THICK MEMBRANE",
+        4 => "ADRENALINE",
+        5 => "CYTOKINES",
+        6 => "CLOTTING FACTOR",
+        _ => "DEEP BREATH",
+    }
+}
+
+pub fn mutation_line(i: u64) -> str {
+    match i {
+        0 => "+1 antibody a shot",
+        1 => "wider reach, richer cells",
+        2 => "the beat forgives more",
+        3 => "wounds hurt a quarter less",
+        4 => "surge returns much sooner",
+        5 => "the storm gathers faster",
+        6 => "+2 shields, platelets give 2",
+        _ => "oxygen lasts a fifth longer",
+    }
+}
+
+pub struct Game {
+    pub rng: std.rand.Rng
+    pub phase: Phase
+    pub time: f32
+    pub phase_t: f32
+    /// 0 resting, 1 racing, 2 fibrillation.
+    pub level: u64
+    pub s: f32
+    pub u: f32
+    pub v: f32
+    pub vu: f32
+    pub vv: f32
+    pub speed: f32
+    pub ax: f32
+    pub ay: f32
+    pub life: f32
+    pub shield: u64
+    pub storm: f32
+    pub storm_wave: f32
+    pub score: u64
+    pub shown: f32
+    pub combo: u64
+    pub combo_t: f32
+    pub best_combo: u64
+    pub kills: u64
+    pub sips: u64
+    pub crits: u64
+    pub shots: u64
+    pub hits: u64
+    pub beat: f32
+    pub beats: u64
+    pub dubbed: bool
+    pub bpm: f32
+    pub squeeze: f32
+    pub surge: f32
+    pub surge_cd: f32
+    pub fire_cd: f32
+    pub safe: f32
+    pub ents: Vec<Ent>
+    pub sparks: Vec<Spark>
+    pub pops: Vec<Pop>
+    pub sounds: Vec<Sound>
+    pub next_wave: f32
+    pub wave_n: u64
+    pub zone: u64
+    pub zone_t: f32
+    pub shake: f32
+    pub hurt: f32
+    /// Blood thrown onto the lens since the caller last looked.
+    pub splat: f32
+    pub genes: [u64; 8]
+    pub offer: [u64; 3]
+    pub next_mark: u32
+    pub lock: u32
+    pub boss_hp: f32
+    pub boss_full: f32
+    pub boss_t: f32
+    pub slow: f32
+    pub good_beat: f32
+    pub cause: str
+    /// The branch chosen at a fork, and how far into it you have been carried, both -1..1.
+    pub side: f32
+    pub lane: f32
+    /// The branch that holds oxygen; hunters guard the shields in the other.
+    pub rich: f32
+    pub fork: f32
+    /// A warning on screen: what is coming, and what to do about it.
+    pub call: str
+    pub hint: str
+    pub call_t: f32
+    pub call_c: V3
+    pub met: [bool; 5]
+}
+
+pub fn Game.new(seed: u64) -> Game {
+    let g = Game {
+        rng: std.rand.seeded(seed), phase: .Title, time: 0.0, phase_t: 0.0, level: 1, s: 20.0, u: 0.0, v: 0.0, vu: 0.0, vv: 0.0, speed: 9.0,
+        ax: 0.0, ay: 0.0, life: 100.0, shield: 1, storm: 0.0, storm_wave: -1.0, score: 0, shown: 0.0, combo: 0, combo_t: 0.0, best_combo: 0,
+        kills: 0, sips: 0, crits: 0, shots: 0, hits: 0, beat: 0.0, beats: 0, dubbed: false, bpm: 60.0, squeeze: 0.0, surge: 0.0, surge_cd: 0.0, fire_cd: 0.0,
+        safe: 0.0, ents: [], sparks: [], pops: [], sounds: [], next_wave: 70.0, wave_n: 0, zone: 0, zone_t: 0.0, shake: 0.0, hurt: 0.0, splat: 0.0,
+        genes: [0, 0, 0, 0, 0, 0, 0, 0], offer: [0, 1, 2], next_mark: 1, lock: 0, boss_hp: 0.0, boss_full: 1.0, boss_t: 0.0, slow: 1.0, good_beat: 0.0, cause: "",
+        side: 0.0, lane: 0.0, rich: 1.0, fork: -1.0, call: "", hint: "", call_t: 0.0, call_c: v3(1.0, 1.0, 1.0), met: [false, false, false, false, false],
+    }
+    g
+}
+
+/// Starts a run at a difficulty.
+pub fn Game.begin(mut g: Game, level: u64) {
+    let seed = g.rng.next()
+    g = Game.new(seed)
+    g.level = level
+    g.phase = .Play
+    g.zone_t = 0.0
+    g.speed = zone(0).speed
+    if level == 0 { g.shield = 3 }
+}
+
+@inline pub fn Game.playing(g: Game) -> bool { g.phase == .Play }
+
+/// Seconds from the nearest beat.
+pub fn Game.off_beat(g: Game) -> f32 { minf(g.beat, 1.0 - g.beat) * 60.0 / g.bpm }
+pub fn Game.window(g: Game) -> f32 { (if g.level == 0 { 0.155 } else if g.level == 1 { 0.125 } else { 0.10 }) * (1.0 + 0.4 * g.genes[2].to_f32()) }
+pub fn Game.on_beat(g: Game) -> bool { g.off_beat() <= g.window() }
+pub fn Game.drain(g: Game) -> f32 {
+    let base: f32 = if g.level == 0 { 2.2 } else if g.level == 1 { 3.2 } else { 3.9 }
+    let k: f32 = 1.0
+    for _ in 0..g.genes[7] { k *= 0.8 }
+    (base + g.zone.to_f32() * 0.40) * k
+}
+pub fn Game.surge_rest(g: Game) -> f32 {
+    let k: f32 = 2.6
+    for _ in 0..g.genes[4] { k *= 0.65 }
+    k
+}
+
+/// How far along the whole journey, 0..1.
+pub fn Game.progress(g: Game) -> f32 { sat(g.s / zone_start(ZONES - 1)) }
+
+/// The blood type you earn. O negative can save anyone.
+pub fn Game.rank(g: Game) -> str {
+    let k = g.score + if g.phase == .Won { 40000 } else { 0 }
+    if k > 420000 { "O-" } else if k > 300000 { "O+" } else if k > 200000 { "A-" } else if k > 110000 { "A+" } else if k > 50000 { "B-" } else if k > 15000 { "B+" } else { "AB+" }
+}
+
+/// How far the body may drift from the lens: half of every move at first, never past `most`.
+priv fn drift(v: f32, most: f32) -> f32 {
+    let x = v * 0.5 / most
+    v * 0.5 / (1.0 + x * x).sqrt()
+}
+
+pub fn Game.camera(g: Game) -> Camera {
+    let back = 7.0 + 2.2 * smooth(0.0, 0.5, g.surge)
+    let cs = g.s - back
+    let jolt = g.shake * g.shake
+    let cu = g.u - drift(g.u, 3.4)
+    let cv = g.v - drift(g.v, 1.45)
+    // It rides above and behind you, so you never cover what is coming, but stays inside the wall.
+    let most = room_at(cs) * 0.78
+    let lift = minf(cv + 2.2 + minf(g.v, 0.0) * 0.34, maxf(most * most - cu * cu, 0.5).sqrt())
+    let at = v3(path_x(cs) + g.lane * split_at(cs) + cu + (g.time * 71.0).sin() * jolt * 0.55, path_y(cs) + lift + (g.time * 83.0).cos() * jolt * 0.55, cs)
+    // It looks back toward the middle of the vessel, but only so steeply.
+    let ahead = g.s + 15.0
+    let to = v3(path_x(ahead) + g.lane * split_at(ahead) + cu - drift(cu * 0.96, 3.0), path_y(ahead) + cv - drift(cv * 0.96, 1.5) + 0.8, ahead)
+    let fwd = to.sub(at).unit()
+    // It leans into every bend.
+    let roll = clampf(g.vu * -0.012, -0.22, 0.22) + clampf(bend_x(g.s + 8.0) * 0.045, -0.16, 0.16)
+    let right = v3(roll.sin(), roll.cos(), 0.0).cross(fwd).unit()
+    Camera { at, fwd, right, up: fwd.cross(right), zoom: 0.60 + 0.18 * smooth(0.0, 0.4, g.surge) - g.squeeze * 0.012 }
+}
+
+/// How far off the middle of the whole vessel it is, whichever branch it is in.
+@inline pub fn Ent.off(e: Ent) -> f32 { if e.side == 0.0 { e.u } else { e.u + e.side * split_at(e.s) } }
+pub fn Game.off(g: Game) -> f32 { g.u + g.lane * split_at(g.s) }
+pub fn Ent.world(e: Ent) -> V3 { v3(path_x(e.s) + e.off(), path_y(e.s) + e.v, e.s) }
+/// Out in the open: neither hidden, nor still coming out, nor passing you.
+pub fn Ent.awake(e: Ent) -> bool { e.wait <= 0.0 && e.born >= 1.0 && !e.rear }
+/// In a branch you did not take.
+pub fn Game.apart(g: Game, e: Ent) -> bool { g.side != 0.0 && e.side != 0.0 && g.side != e.side }
+
+/// Adds a body, with the numbers its kind starts from.
+pub fn Game.put(mut g: Game, kind: Kind, s: f32, u: f32, v: f32) {
+    let (r, hp): (f32, f32) = match kind {
+        .Red => (0.88, 1.0),
+        .Sickle => (1.5, 1.0),
+        .Virion => (1.55, 2.0),
+        .Blast => (1.9, 6.0),
+        .Platelet => (0.95, 1.0),
+        .Bolt => (0.62, 1.0),
+        .Gate => (2.7, 1.0),
+        .Wound => (1.6, 3.0),
+        .Boss => (7.0, 100.0),
+        .Hero => (1.0, 1.0),
+    }
+    let seed = g.rng.unit_f32() * 6.28
+    let wx = g.rng.range_f32(-1.6, 1.6)
+    let wy = g.rng.range_f32(-1.6, 1.6)
+    let mark = g.next_mark
+    g.next_mark += 1
+    g.ents.push(Ent { kind, s, u, v, ax: seed, ay: seed * 1.7, wx, wy, r, hp, full: hp, seed, mark })
+}
+
+pub fn Game.burst(mut g: Game, e: Ent, n: u64, c: V3, force: f32) {
+    for _ in 0..n {
+        if g.sparks.len() > 420 { return }
+        let a = g.rng.unit_f32() * TAU
+        let k = g.rng.range_f32(0.25, 1.0) * force
+        let life = g.rng.range_f32(0.35, 1.0)
+        let size = g.rng.range_f32(0.08, 0.26)
+        let vs = e.vs + g.speed * 0.6 + g.rng.range_f32(-1.0, 1.0) * force
+        g.sparks.push(Spark { s: e.s, u: e.u, v: e.v, vs, vu: a.cos() * k, vv: a.sin() * k, age: 0.0, life, size, c })
+    }
+}
+
+pub fn Game.pop(mut g: Game, e: Ent, text: str, c: V3) {
+    if g.pops.len() < 12 { g.pops.push(Pop { s: e.s, u: e.u, v: e.v, age: 0.0, text: text.clone(), c }) }
+}
+
+priv fn Game.chain(mut g: Game, n: u64) {
+    g.combo += n
+    g.combo_t = 3.4
+    if g.combo > g.best_combo { g.best_combo = g.combo }
+}
+
+/// Score multiplier: one more for every eight in the chain.
+pub fn Game.mult(g: Game) -> u64 { std.num.min(1 + g.combo / 8, 8) }
+
+priv fn Game.gain_storm(mut g: Game, k: f32) {
+    if g.storm_wave < 0.0 { g.storm = minf(1.0, g.storm + k * (1.0 + 0.4 * g.genes[5].to_f32())) }
+}
+
+/// Takes a hit, unless surging, just hit, or shielded.
+pub fn Game.wound(mut g: Game, amount: f32, cause: str) {
+    if g.surge > 0.0 || g.safe > 0.0 || g.phase != .Play { return }
+    g.safe = 0.8
+    g.shake = 1.0
+    g.hits += 1
+    if g.shield > 0 {
+        g.shield -= 1
+        g.sounds.push(.Shield)
+        g.good_beat = 0.0
+        return
+    }
+    let k: f32 = if g.level == 0 { 0.65 } else if g.level == 1 { 1.0 } else { 1.3 }
+    for _ in 0..g.genes[3] { k *= 0.75 }
+    g.life -= amount * k
+    g.hurt = 1.0
+    g.combo = g.combo / 2
+    g.splat += 0.25 + amount * 0.012
+    g.cause = cause.clone()
+    g.sounds.push(.Hurt)
+}
+
+pub fn threat(k: Kind) -> bool { k is .Sickle | .Virion | .Blast | .Wound | .Boss }
+
+pub fn kind_name(k: Kind) -> str {
+    match k {
+        .Red => "red cell",
+        .Sickle => "SICKLE CELL",
+        .Virion => "VIRION",
+        .Blast => "BLAST",
+        .Platelet => "platelet",
+        .Bolt => "antibody",
+        .Gate => "FIBRIN WEB",
+        .Wound => "HAEMORRHAGE",
+        .Boss => "THE EMBOLUS",
+        .Hero => "you",
+    }
+}
+
+priv fn Game.slay(mut g: Game, e: Ent) {
+    let worth: u64 = match e.kind {
+        .Sickle => 60,
+        .Virion => 90,
+        .Blast => if e.r > 1.5 { 160 } else { 70 },
+        .Wound => 200,
+        _ => 0,
+    }
+    g.kills += 1
+    g.chain(1)
+    let gain = worth * g.mult()
+    g.score += gain
+    g.gain_storm(0.055)
+    match e.kind {
+        .Wound => {
+            g.sounds.push(.Seal)
+            g.pop(e, "SEALED +$gain", HELP)
+            g.burst(e, 16, HELP, 7.0)
+        }
+        .Blast => {
+            g.sounds.push(.Kill)
+            g.pop(e, "+$gain", tint(e.kind))
+            g.burst(e, 26, tint(e.kind), 11.0)
+            if e.r > 1.5 {
+                // It divides. Of course it does.
+                for side in 0u64..2 {
+                    let d: f32 = if side == 0 { -1.4 } else { 1.4 }
+                    g.put(.Blast, e.s, e.u + d, e.v)
+                    let i = g.ents.len() - 1
+                    let k = g.ents[i]
+                    k.r = 1.1
+                    k.hp = 2.0
+                    k.full = 2.0
+                    k.vu = d * 3.4
+                    k.vs = e.vs + 5.0
+                    g.ents[i] = k
+                }
+            }
+        }
+        _ => {
+            g.sounds.push(.Kill)
+            g.pop(e, "+$gain", tint(e.kind))
+            g.burst(e, 16, tint(e.kind), 9.0)
+        }
+    }
+}
+
+/// Hides an enemy in the wall. It breaks out as you near, and swims to `u`, `v`.
+priv fn Game.hide(mut g: Game, kind: Kind, s: f32, u: f32, v: f32, side: f32) {
+    g.put(kind, s, u, v)
+    let i = g.ents.len() - 1
+    let e = g.ents[i]
+    let rho = (u * u + v * v).sqrt() + 0.001
+    let wall = room_at(s)
+    e.side = side
+    e.wait = 25.0 + zone_blend(s).speed * 0.80
+    e.born = 0.0
+    e.hu = u
+    e.hv = v
+    e.fu = u / rho * wall
+    e.fv = v / rho * wall
+    e.u = e.fu
+    e.v = e.fv
+    g.ents[i] = e
+}
+
+/// One that lets you pass, then comes up from behind.
+priv fn Game.stalk(mut g: Game, kind: Kind, s: f32, a: f32) {
+    let room = room_at(s) - 1.7
+    g.put(kind, s, a.cos() * room, a.sin() * room)
+    let i = g.ents.len() - 1
+    let e = g.ents[i]
+    e.wait = 0.5
+    e.rear = true
+    g.ents[i] = e
+}
+
+priv fn Game.warn(mut g: Game, call: str, hint: str, c: V3) {
+    g.call = call.clone()
+    g.hint = hint.clone()
+    g.call_c = c
+    g.call_t = 2.6
+}
+
+/// The first time each enemy shows itself, says what it is.
+priv fn Game.meet(mut g: Game, k: Kind) {
+    let (i, call, hint): (u64, str, str) = match k {
+        .Sickle => (0, "SICKLE CELLS", "one hit each. slip through the gap in the wheel"),
+        .Virion => (1, "VIRIONS", "they hunt you. two hits each"),
+        .Blast => (2, "BLAST", "slow and thick. it splits in two"),
+        .Wound => (3, "TORN WALL", "it drags you out. shoot it shut or steer away"),
+        _ => (4, "FIBRIN WEB", "steer through the ring, or surge"),
+    }
+    if g.met[i] { return }
+    g.met[i] = true
+    g.warn(call, hint, tint(k))
+}
+
+/// A ribbon of oxygen worth steering for: it curls, and `side` says which branch it runs in.
+priv fn Game.ribbon(mut g: Game, s: f32, n: u64, a: f32, curl: f32, rad: f32, side: f32) {
+    for i in 0..n {
+        let t = a + curl * i.to_f32()
+        g.put(.Red, s + i.to_f32() * 3.3, t.cos() * rad, t.sin() * rad)
+        let k = g.ents.len() - 1
+        let e = g.ents[k]
+        e.side = side
+        g.ents[k] = e
+    }
+}
+
+/// One branch full of oxygen, the other of shields with hunters around them.
+priv fn Game.lay_fork(mut g: Game, from: f32) {
+    let hard = zone_at(from) + g.level
+    g.fork = from
+    g.rich = if g.rng.below(2) == 0 { -1.0 } else { 1.0 }
+    let s = from + FORK_OPEN - 6.0
+    let room = room_at(from + 70.0) - 1.7
+    let a = g.rng.unit_f32() * TAU
+    g.ribbon(s, 16, a, 0.42, room * 0.62, g.rich)
+    for i in 0u64..3 { g.hide(.Sickle, s + 14.0 + i.to_f32() * 24.0, -(a + i.to_f32()).cos() * room * 0.55, -(a + i.to_f32()).sin() * room * 0.55, g.rich) }
+    let wild = -g.rich
+    for i in 0u64..2 {
+        g.put(.Platelet, s + 22.0 + i.to_f32() * 34.0, 0.0, 0.0)
+        let k = g.ents.len() - 1
+        let e = g.ents[k]
+        e.side = wild
+        g.ents[k] = e
+    }
+    g.ribbon(s + 60.0, 5, a, -0.5, room * 0.5, wild)
+    for i in 0..3 + std.num.min(hard, 6) / 2 {
+        let t = a + i.to_f32() * 2.2
+        g.hide(if i % 3 == 2 { .Blast } else { .Virion }, s + 12.0 + i.to_f32() * 13.0, t.cos() * room * 0.7, t.sin() * room * 0.7, wild)
+    }
+}
+
+/// Lays out one pattern of bodies around depth `s`, and says how much of the vessel it fills.
+priv fn Game.lay(mut g: Game, s: f32) -> f32 {
+    let z = zone_at(s)
+    let room = room_at(s) - 1.7
+    let a = g.rng.unit_f32() * TAU
+    let hard = z + g.level
+    if next_fork(s) is .Some(from) && s + 24.0 > from {
+        if from != g.fork { g.lay_fork(from) }
+        return maxf(from + FORK_LEN - 14.0 - s, 4.0)
+    }
+    if rapids(s + 12.0) > 0.2 {
+        // The rapids are a gift: speed, and a river of oxygen to thread.
+        g.ribbon(s + 6.0, 13, a, 0.55, room * 0.6, 0.0)
+        if hard >= 2 { g.hide(.Sickle, s + 40.0, -a.cos() * room * 0.5, -a.sin() * room * 0.5, 0.0) }
+        return 46.0
+    }
+    g.wave_n += 1
+    if g.wave_n % (if hard >= 3 { 3 } else { 2 }) == 1 {
+        let n: u64 = 5 + g.rng.below(3)
+        g.ribbon(s, n, a, g.rng.range_f32(-0.5, 0.5), room * g.rng.range_f32(0.25, 0.88), 0.0)
+        if g.rng.below(9) == 0 { g.put(.Platelet, s + 10.0, -a.cos() * room * 0.6, -a.sin() * room * 0.6) }
+        // A lone scout or two across from the oxygen, so the quiet is never empty.
+        for i in 0..1 + g.rng.below(2) + (if z == 0 { 1 } else { 0 }) {
+            let t = a + 2.4 + i.to_f32() * 1.5
+            g.hide(if z > 0 && g.rng.below(3) == 0 { .Virion } else { .Sickle }, s + 3.0 + i.to_f32() * 9.0, t.cos() * room * 0.6, t.sin() * room * 0.6, 0.0)
+        }
+        return n.to_f32() * 2.4
+    }
+    let roll = g.rng.below(100)
+    let form = g.rng.below(3)
+    let mix_at: [u64; 5] = match z {
+        0 => [58, 90, 90, 100, 100],
+        1 => [36, 62, 76, 92, 100],
+        2 => [22, 62, 72, 88, 100],
+        3 => [24, 48, 74, 86, 100],
+        _ => [18, 44, 68, 88, 100],
+    }
+    if roll < mix_at[0] {
+        let n = 3 + std.num.min(hard, 5)
+        if form == 0 || hard < 1 {
+            // An iris: blades close in from every side at once, with one gap.
+            for i in 0..n {
+                let t = a + i.to_f32() * TAU / (n + 1).to_f32()
+                g.hide(.Sickle, s, t.cos() * room * 0.62, t.sin() * room * 0.62, 0.0)
+            }
+            12.0
+        } else if form == 1 {
+            // A corkscrew: one after another around the wall.
+            for i in 0..n + 1 {
+                let t = a + i.to_f32() * 0.95
+                g.hide(.Sickle, s + i.to_f32() * 4.2, t.cos() * room * 0.66, t.sin() * room * 0.66, 0.0)
+            }
+            10.0 + n.to_f32() * 3.0
+        } else {
+            // Shears: pairs that cut across from opposite walls.
+            for i in 0..(n + 1) / 2 {
+                let t = a + i.to_f32() * 1.2
+                for k in 0u64..2 {
+                    let q = t + k.to_f32() * TAU * 0.5
+                    g.hide(.Sickle, s + i.to_f32() * 7.5, q.cos() * room * 0.42, q.sin() * room * 0.42, 0.0)
+                }
+            }
+            10.0 + n.to_f32() * 2.4
+        }
+    } else if roll < mix_at[1] {
+        let n = 1 + std.num.min(hard + 1, 6) / 2 + g.rng.below(2)
+        if form == 0 && hard >= 1 {
+            // Stalkers: they let you pass, then overtake along the walls.
+            for i in 0..std.num.min(n, 3) { g.stalk(.Virion, s + i.to_f32() * 5.0, a + i.to_f32() * 2.4) }
+        } else {
+            for i in 0..n {
+                // A nest: they boil out of one side of the wall. Or a ring, from all around.
+                let t = if form == 1 { a + (i.to_f32() - n.to_f32() * 0.5) * 0.55 } else { a + i.to_f32() * TAU / n.to_f32() }
+                g.hide(.Virion, s + i.to_f32() * 3.5, t.cos() * room * 0.8, t.sin() * room * 0.8, 0.0)
+            }
+        }
+        14.0
+    } else if roll < mix_at[2] {
+        g.hide(.Blast, s + 3.0, a.cos() * room * 0.45, a.sin() * room * 0.45, 0.0)
+        if hard >= 4 { g.hide(.Blast, s + 9.0, -a.cos() * room * 0.5, -a.sin() * room * 0.5, 0.0) } else if hard >= 2 {
+            g.hide(.Sickle, s + 6.0, -a.sin() * room * 0.7, a.cos() * room * 0.7, 0.0)
+            g.hide(.Sickle, s + 6.0, a.sin() * room * 0.7, -a.cos() * room * 0.7, 0.0)
+        }
+        13.0
+    } else if roll < mix_at[3] {
+        let hole = room * g.rng.range_f32(0.15, 0.55)
+        g.put(.Gate, s + 6.0, a.cos() * hole, a.sin() * hole)
+        let i = g.ents.len() - 1
+        let k = g.ents[i]
+        k.r = maxf(2.2, 3.3 - 0.15 * hard.to_f32())
+        g.ents[i] = k
+        17.0
+    } else {
+        let wall = room_at(s + 4.0)
+        g.put(.Wound, s + 4.0, a.cos() * wall, a.sin() * wall)
+        g.put(.Platelet, s + 6.0, -a.cos() * room * 0.4, -a.sin() * room * 0.4)
+        if hard >= 3 { g.hide(.Virion, s + 5.0, a.cos() * room * 0.7, a.sin() * room * 0.7, 0.0) }
+        14.0
+    }
+}
+
+priv fn Game.shoot(mut g: Game, crit: bool) {
+    let cam = g.camera()
+    let d = cam.fwd.mad(cam.right, g.ax * cam.zoom).mad(cam.up, g.ay * cam.zoom).unit()
+    // Where the reticle points, some way down the vessel.
+    let far: f32 = 38.0
+    let p = cam.at.mad(d, far)
+    let z = room_at(p.z) - 0.8
+    let tu = p.x - path_x(p.z)
+    // Past a fork, a shot belongs to the branch it was aimed down.
+    let side = if g.side != 0.0 { g.side } else if tu < 0.0 { -1.0 } else { 1.0 }
+    tu -= side * split_at(p.z)
+    let mine = g.off() - side * split_at(g.s)
+    let tv = p.y - path_y(p.z)
+    let rho = (tu * tu + tv * tv).sqrt()
+    if rho > z {
+        tu *= z / rho
+        tv *= z / rho
+    }
+    let n = 1 + g.genes[0]
+    let vs = g.speed + 82.0
+    let time = maxf(p.z - g.s, 4.0) / vs
+    for i in 0..n {
+        let off = (i.to_f32() - (n - 1).to_f32() * 0.5) * 0.9
+        let mark = g.next_mark
+        g.next_mark += 1
+        g.ents.push(Ent {
+            kind: .Bolt, s: g.s + 1.2, u: mine + off, v: g.v, side, vs, vu: (tu + off - mine) / time, vv: (tv - g.v) / time,
+            r: if crit { 0.95 } else { 0.62 }, power: if crit { 3.0 } else { 1.0 }, pierce: if crit { 3 } else { 0 }, mark, wy: 9.0, seed: g.lock.to_f32(),
+        })
+    }
+    g.shots += 1
+    g.sounds.push(if crit { .Crit } else { .Shot })
+}
+
+/// Finds what the reticle is nearest to.
+priv fn Game.seek(mut g: Game) {
+    let cam = g.camera()
+    let best: f32 = 0.30
+    g.lock = 0
+    for e in g.ents {
+        if !threat(e.kind) && e.kind != .Gate || e.dead || e.kind == .Gate || e.wait > 0.0 || e.rear || e.born < 0.25 || g.apart(e) { continue }
+        let q = e.world().sub(cam.at)
+        let z = q.dot(cam.fwd)
+        if z < 8.0 || z > 56.0 { continue }
+        let x = q.dot(cam.right) / (z * cam.zoom) - g.ax
+        let y = q.dot(cam.up) / (z * cam.zoom) - g.ay
+        let d = (x * x + y * y).sqrt() - e.r / (z * cam.zoom) * 0.6
+        if d < best {
+            best = d
+            g.lock = e.mark
+        }
+    }
+}
+
+priv fn Game.find(g: Game, mark: u32) -> Option<u64> {
+    for i in 0..g.ents.len() { if g.ents[i].mark == mark && !g.ents[i].dead { return .Some(i) } }
+    .None
+}
+
+priv fn Game.beat_on(mut g: Game, dt: f32) {
+    g.beat += dt * g.bpm / 60.0
+    if g.beat >= 1.0 {
+        g.beat -= 1.0
+        g.beats += 1
+        g.dubbed = false
+        g.squeeze = 1.0
+        g.sounds.push(.Lub)
+    }
+    if g.beat > 0.30 && !g.dubbed {
+        g.dubbed = true
+        g.squeeze = maxf(g.squeeze, 0.55)
+        g.sounds.push(.Dub)
+    }
+    g.squeeze *= (-dt * 6.5).exp()
+}
+
+/// Whether nothing but blood lies between the lens and where a body is, or is about to be.
+pub fn Game.sees(g: Game, from: V3, e: Ent) -> bool {
+    let k = if e.wait > 0.0 { 0.80 } else { 1.0 }
+    let to = v3(path_x(e.s) + (e.u + e.side * split_at(e.s)) * k, path_y(e.s) + e.v * k, e.s)
+    for i in 1u64..9 {
+        let p = from.lerp(to, i.to_f32() / 9.0)
+        let split = split_at(p.z)
+        let x = p.x - path_x(p.z)
+        x = if x > 0.0 { x - split } else { x + split }
+        let y = p.y - path_y(p.z)
+        let r = room_at(p.z)
+        if x * x + y * y > r * r { return false }
+    }
+    // A web hides what is behind it, except through its hole.
+    for w in g.ents {
+        if w.kind != .Gate || w.s <= from.z || w.s >= to.z { continue }
+        let p = from.lerp(to, (w.s - from.z) / (to.z - from.z))
+        let x = p.x - path_x(w.s) - w.u
+        let y = p.y - path_y(w.s) - w.v
+        if x * x + y * y > w.r * w.r { return false }
+    }
+    true
+}
+
+priv fn Game.move_bodies(mut g: Game, dt: f32) {
+    let hs = g.s
+    let at = g.camera().at
+    // Never more out at once than can be read at a glance.
+    let out: u64 = 0
+    for e in g.ents { if threat(e.kind) && e.wait <= 0.0 && e.s > hs { out += 1 } }
+    let most = 8 + g.level * 2
+    for i in 0..g.ents.len() {
+        let e = g.ents[i]
+        e.age += dt
+        e.flash = maxf(0.0, e.flash - dt * 6.0)
+        e.ax += e.wx * dt
+        e.ay += e.wy * dt
+        let ahead = e.s - hs
+        if e.wait > 0.0 {
+            let full = out >= most
+            if full && ahead < 18.0 && !e.rear && e.wait < 100.0 { e.dead = true }
+            if !e.dead && (!full || e.wait > 100.0) && (if e.rear { ahead < 0.0 } else { ahead < 18.0 || ahead < e.wait && g.sees(at, e) }) && g.phase == .Play {
+                e.wait = 0.0
+                out += 1
+                g.sounds.push(.Burst)
+                if e.rear {
+                    // Along the side you are not on.
+                    let room = room_at(hs) - 1.6
+                    let rho = (g.u * g.u + g.v * g.v).sqrt()
+                    if rho > 1.0 {
+                        let turn_: f32 = if i % 2 == 0 { 0.5 } else { -0.5 }
+                        e.u = (-g.u * turn_.cos() + g.v * turn_.sin()) / rho * room
+                        e.v = (-g.v * turn_.cos() - g.u * turn_.sin()) / rho * room
+                    }
+                    e.s = hs - 6.5
+                    e.side = g.side
+                    g.warn("BEHIND YOU", "they pass along the wall, then turn", tint(e.kind))
+                } else {
+                    g.meet(e.kind)
+                    g.burst(e, 9, tint(e.kind), 7.0)
+                }
+            }
+            if ahead < -8.0 { e.dead = true }
+            g.ents[i] = e
+            continue
+        }
+        if e.kind is .Gate | .Wound && ahead < 52.0 { g.meet(e.kind) }
+        if e.born < 1.0 {
+            // Out of the wall and into place, keeping its distance so you see it arrive.
+            e.born = minf(1.0, e.born + dt * 1.35)
+            let k = smooth(0.0, 1.0, e.born)
+            let hop = (k * 3.14159).sin() * 0.12
+            e.u = mix(e.fu, e.hu, k + hop)
+            e.v = mix(e.fv, e.hv, k + hop)
+            e.vs = g.speed * 0.72
+            e.s += e.vs * dt
+            g.ents[i] = e
+            continue
+        }
+        if e.rear {
+            e.vs = g.speed + 21.0
+            e.s += e.vs * dt
+            if ahead > 25.0 {
+                e.rear = false
+                e.age = 0.0
+            }
+            g.ents[i] = e
+            continue
+        }
+        match e.kind {
+            .Red => {
+                e.vs = g.speed * 0.28
+                let du = g.off() - e.off()
+                let dv = g.v - e.v
+                let d = (du * du + dv * dv + ahead * ahead).sqrt()
+                let reach = 3.0 * (1.0 + 0.5 * g.genes[1].to_f32())
+                if d < reach && g.phase == .Play {
+                    let k = 15.0 * (1.0 - d / reach) + 5.0
+                    e.vu = du * k
+                    e.vv = dv * k
+                } else {
+                    e.vu = (e.age * 1.1 + e.seed).sin() * 0.35
+                    e.vv = (e.age * 0.9 + e.seed).cos() * 0.35
+                }
+            }
+            .Platelet => {
+                e.vs = g.speed * 0.35
+                if ahead < 6.0 {
+                    e.vu = (g.off() - e.off()) * 2.4
+                    e.vv = (g.v - e.v) * 2.4
+                }
+            }
+            .Sickle => {
+                e.vs = -2.0
+                // The whole wheel turns.
+                let w: f32 = if e.seed > 3.14 { 0.7 } else { -0.7 }
+                e.vu = -e.v * w
+                e.vv = e.u * w
+                e.wy = 4.0
+            }
+            .Virion => {
+                e.vs = if ahead < 26.0 { g.speed * 0.62 } else { 0.0 }
+                let hunt = 1.25 + g.level.to_f32() * 0.35 + g.zone.to_f32() * 0.08
+                e.vu = ease(e.vu, (g.off() - e.off()) * hunt, 2.0, dt)
+                e.vv = ease(e.vv, (g.v - e.v) * hunt, 2.0, dt)
+            }
+            .Blast => {
+                e.vs = if ahead < 30.0 { ease(e.vs, g.speed * 0.66, 1.5, dt) } else { 0.0 }
+                e.vu = ease(e.vu, (g.off() - e.off()) * 0.55, 1.4, dt)
+                e.vv = ease(e.vv, (g.v - e.v) * 0.55, 1.4, dt)
+                e.wx = 0.4
+            }
+            .Bolt => {
+                // Antibodies know what they are looking for.
+                if e.seed > 0.5 && g.find(e.seed.to_u32()) is .Some(j) {
+                    let q = g.ents[j]
+                    let t = maxf((q.s - e.s) / (e.vs - q.vs), 0.02)
+                    if q.s > e.s {
+                        // They lean toward it; they cannot turn on the spot.
+                        e.vu = ease(e.vu, (q.u - e.u) / t + q.vu, 7.0 * e.power, dt)
+                        e.vv = ease(e.vv, (q.v - e.v) / t + q.vv, 7.0 * e.power, dt)
+                    }
+                }
+            }
+            .Boss => {
+                e.s = g.s + 25.0 + (g.boss_t * 0.6).sin() * 3.0
+                e.u = (g.boss_t * 0.5).sin() * 3.4
+                e.v = (g.boss_t * 0.37).cos() * 2.6
+                let shut = if g.boss_hp < g.boss_full * 0.34 { 0.35 } else { 0.0 }
+                e.open = maxf(shut, smooth(0.30, 0.10, minf(g.beat, 1.0 - g.beat)))
+            }
+            .Gate | .Wound | .Hero => ()
+        }
+        e.s += e.vs * dt
+        e.u += e.vu * dt
+        e.v += e.vv * dt
+        if !(e.kind is .Gate | .Wound | .Boss) {
+            // At a fork everything is carried down the branch it was nearer to.
+            let split = split_at(e.s)
+            if split <= 0.0 { if e.kind != .Bolt { e.side = 0.0 } } else if e.side == 0.0 {
+                e.side = if e.u < 0.0 { -1.0 } else { 1.0 }
+                e.u -= e.side * split
+            }
+            let room = room_at(e.s) - e.r * 0.7
+            let rho = (e.u * e.u + e.v * e.v).sqrt()
+            if rho > room {
+                if e.kind == .Bolt { e.dead = true } else {
+                    e.u *= room / rho
+                    e.v *= room / rho
+                }
+            }
+        }
+        if e.s < hs - 9.0 || e.kind == .Bolt && e.s > hs + 80.0 { e.dead = true }
+        g.ents[i] = e
+    }
+}
+
+priv fn Game.strike(mut g: Game) {
+    let n = g.ents.len()
+    for i in 0..n {
+        let b = g.ents[i]
+        if b.kind != .Bolt || b.dead { continue }
+        for j in 0..n {
+            let e = g.ents[j]
+            if e.dead || !threat(e.kind) && e.kind != .Gate || e.wait > 0.0 || e.rear { continue }
+            if e.kind == .Gate {
+                if (b.s - e.s).abs() < 0.9 {
+                    let du = b.u - e.u
+                    let dv = b.v - e.v
+                    if (du * du + dv * dv).sqrt() > e.r {
+                        // Antibodies eat the web away: the way through widens.
+                        e.r += 0.22 * b.power
+                        e.flash = 0.7
+                        b.dead = true
+                        g.ents[j] = e
+                        g.ents[i] = b
+                        g.burst(b, 5, v3(1.0, 0.7, 0.4), 6.0)
+                        g.sounds.push(.Hit)
+                        break
+                    }
+                }
+                continue
+            }
+            let reach = e.r * (if e.kind == .Boss { 0.86 } else { 0.95 }) + b.r * 0.6
+            let ds = b.s - e.s
+            if ds.abs() > reach { continue }
+            let du = b.off() - e.off()
+            let dv = b.v - e.v
+            if ds * ds + du * du + dv * dv > reach * reach { continue }
+            if b.power > 1.0 { g.crits += 1 }
+            if e.kind == .Boss {
+                let clean = e.open > 0.35
+                let hit = if clean { b.power } else { b.power * 0.2 }
+                g.boss_hp -= hit
+                e.flash = if clean { 0.8 } else { 0.15 }
+                g.ents[j] = e
+                b.dead = true
+                g.ents[i] = b
+                g.sounds.push(if clean { .Hit } else { .Clang })
+                g.burst(b, if clean { 12 } else { 3 }, if clean { v3(1.0, 0.7, 0.3) } else { v3(0.5, 0.05, 0.05) }, 10.0)
+                if clean {
+                    g.chain(1)
+                    g.score += 40 * g.mult()
+                    g.gain_storm(0.03)
+                    if b.power > 1.0 { g.pop(b, "ON THE BEAT", v3(1.0, 0.9, 0.6)) }
+                }
+                break
+            }
+            e.hp -= b.power
+            e.flash = 1.0
+            g.ents[j] = e
+            if e.hp <= 0.0 {
+                e.dead = true
+                g.ents[j] = e
+                g.slay(e)
+            } else {
+                g.sounds.push(.Hit)
+                g.burst(b, 5, v3(1.0, 0.5, 0.4), 6.0)
+            }
+            if b.pierce > 0 {
+                b.pierce -= 1
+                b.seed = 0.0
+                g.ents[i] = b
+            } else {
+                b.dead = true
+                g.ents[i] = b
+                break
+            }
+        }
+    }
+}
+
+priv fn Game.touch(mut g: Game, dt: f32) {
+    for i in 0..g.ents.len() {
+        let e = g.ents[i]
+        if e.dead || e.kind == .Bolt || !e.awake() { continue }
+        let ds = e.s - g.s
+        let du = e.off() - g.off()
+        let dv = e.v - g.v
+        let d2 = du * du + dv * dv
+        match e.kind {
+            .Red => if ds.abs() < 1.6 && d2 < 3.4 {
+                e.dead = true
+                g.ents[i] = e
+                g.sips += 1
+                g.chain(1)
+                let worth = 12 * g.mult()
+                g.score += worth
+                g.life = minf(100.0, g.life + 2.3 + g.genes[1].to_f32() * 0.7)
+                g.gain_storm(0.018)
+                g.sounds.push(.Sip)
+                g.burst(e, 5, v3(1.0, 0.35, 0.2), 5.0)
+            }
+            .Platelet => if ds.abs() < 1.6 && d2 < 4.0 {
+                e.dead = true
+                g.ents[i] = e
+                g.shield = std.num.min(g.shield + if g.genes[6] > 0 { 2 } else { 1 }, 5)
+                g.score += 50 * g.mult()
+                g.sounds.push(.Shield)
+                g.pop(e, "SHIELD", HELP)
+                g.burst(e, 10, HELP, 6.0)
+            }
+            .Sickle | .Virion | .Blast => {
+                let reach = e.r * 0.72 + 0.7
+                if ds.abs() < reach && d2 < reach * reach {
+                    if g.surge > 0.0 {
+                        e.hp -= 4.0
+                        if e.hp <= 0.0 {
+                            e.dead = true
+                            g.ents[i] = e
+                            g.slay(e)
+                        } else { g.ents[i] = e }
+                    } else if g.safe <= 0.0 {
+                        let (hit, why): (f32, str) = match e.kind {
+                            .Sickle => (11.0, "cut open by a sickle cell"),
+                            .Virion => (13.0, "taken over by a virion"),
+                            _ => (18.0, "crushed by a blast"),
+                        }
+                        e.dead = e.kind != .Blast
+                        g.ents[i] = e
+                        g.burst(e, 14, v3(1.0, 0.1, 0.1), 9.0)
+                        g.wound(hit, why)
+                    }
+                }
+            }
+            .Gate => if ds < 0.3 && ds > -1.2 && e.open < 0.5 {
+                e.open = 1.0
+                if d2.sqrt() > e.r - 0.35 {
+                    if g.surge > 0.0 {
+                        let gain = 120 * g.mult()
+                        g.score += gain
+                        g.chain(2)
+                        g.sounds.push(.Gate)
+                        g.pop(e, "TORN OPEN +$gain", v3(1.0, 0.8, 0.5))
+                        let q = e
+                        q.u = g.u
+                        q.v = g.v
+                        q.s = g.s + 2.0
+                        g.burst(q, 40, v3(1.0, 0.45, 0.2), 14.0)
+                    } else { g.wound(17.0, "caught in a clot") }
+                } else {
+                    let gain = 60 * g.mult()
+                    g.score += gain
+                    g.chain(1)
+                    g.pop(e, "THREADED +$gain", HELP)
+                    g.sounds.push(.Pick)
+                }
+                g.ents[i] = e
+            }
+            .Wound => {
+                // Everything near a tear is dragged out through it.
+                let near = smooth(15.0, 3.0, ds.abs())
+                if near > 0.0 {
+                    let d = d2.sqrt() + 0.4
+                    let pull = near * 58.0 * (if g.surge > 0.0 { 0.2 } else { 1.0 })
+                    g.vu += du / d * pull * dt
+                    g.vv += dv / d * pull * dt
+                    if d < 3.1 && ds.abs() < 3.0 { g.wound(15.0, "bled out through a torn wall") }
+                }
+                if g.sparks.len() < 380 && ds < 55.0 && g.rng.below(100) < 30 {
+                    let a = g.rng.unit_f32() * TAU
+                    let far = g.rng.range_f32(3.0, 7.0)
+                    let k = g.rng.range_f32(0.5, 0.9)
+                    g.sparks.push(Spark { s: e.s + a.cos() * far, u: e.u * (1.0 - k * 0.5) + a.sin() * 2.0, v: e.v * (1.0 - k * 0.5) + a.cos() * 2.0, vs: -a.cos() * far * 1.6, vu: e.u * 0.7, vv: e.v * 0.7, age: 0.0, life: 0.6, size: 0.14, c: v3(1.0, 0.25, 0.15) })
+                }
+            }
+            .Boss | .Bolt | .Hero => ()
+        }
+    }
+}
+
+/// Thrown out by the embolus, from where it hangs to `u`, `v`.
+priv fn Game.spit(mut g: Game, kind: Kind, s: f32, u: f32, v: f32) {
+    g.hide(kind, s, u, v, 0.0)
+    let i = g.ents.len() - 1
+    let e = g.ents[i]
+    e.wait = 200.0
+    for b in g.ents {
+        if b.kind == .Boss {
+            e.fu = b.u
+            e.fv = b.v
+        }
+    }
+    g.ents[i] = e
+}
+
+priv fn Game.boss_turn(mut g: Game, dt: f32) {
+    g.boss_t += dt
+    let rage = 1.0 - g.boss_hp / g.boss_full
+    if g.boss_hp <= 0.0 {
+        g.phase = .Won
+        g.phase_t = 0.0
+        g.sounds.push(.Win)
+        g.shake = 1.6
+        g.score += 5000
+        let e = Ent { kind: .Boss, s: g.s + 25.0, u: 0.0, v: 0.0 }
+        g.burst(e, 160, v3(1.0, 0.5, 0.2), 26.0)
+        g.ents.clear()
+        g.splat += 0.8
+        return
+    }
+    // Every few beats it throws something. Faster as it fails.
+    let gap: u64 = if rage > 0.66 { 3 } else if rage > 0.33 { 4 } else { 5 }
+    if g.wave_n != g.beats && g.beats % gap == 0 {
+        g.wave_n = g.beats
+        let out: u64 = 0
+        for e in g.ents { if threat(e.kind) { out += 1 } }
+        if out > 9 { return }
+        let s = g.s + 21.0
+        let a = g.rng.unit_f32() * TAU
+        let kind = g.rng.below(5)
+        if kind < 2 {
+            // A wheel of sickles. The gap is the way out.
+            let n: u64 = 5 + (rage * 4.0).to_u64()
+            for i in 0..n {
+                let t = a + i.to_f32() * TAU / (n + 2).to_f32()
+                g.spit(.Sickle, s, t.cos() * 5.4, t.sin() * 5.4)
+            }
+        } else if kind < 4 {
+            for i in 0..2 + (rage * 2.5).to_u64() {
+                let t = a + i.to_f32() * 2.1
+                g.spit(.Virion, s - i.to_f32() * 2.0, t.cos() * 7.0, t.sin() * 7.0)
+            }
+        } else { g.spit(.Blast, s, a.cos() * 4.0, a.sin() * 4.0) }
+        for i in 0u64..4 {
+            let t = a + 3.0 + i.to_f32() * 0.35
+            g.put(.Red, s + 6.0 + i.to_f32() * 3.0, t.cos() * 6.0, t.sin() * 6.0)
+        }
+        g.sounds.push(.Boss)
+    }
+}
+
+priv fn Game.offer_genes(mut g: Game) {
+    // Three different ones; favour what the run does not have yet.
+    let bag: Vec<u64> = []
+    for i in 0..MUTATIONS { if g.genes[i] < 2 { bag.push(i) } }
+    for k in 0u64..3 {
+        let at = g.rng.below(bag.len())
+        g.offer[k] = bag[at]
+        let _ = bag.remove(at) ?? 0
+    }
+    g.phase = .Mutate
+    g.phase_t = 0.0
+    g.sounds.push(.Pick)
+}
+
+pub fn Game.take_gene(mut g: Game, slot: u64) {
+    if g.phase != .Mutate || slot > 2 { return }
+    let id = g.offer[slot]
+    g.genes[id] = g.genes[id] + 1
+    if id == 6 { g.shield = std.num.min(g.shield + 2, 5) }
+    g.phase = .Play
+    g.phase_t = 0.0
+    g.zone_t = 0.0
+    g.safe = 1.2
+    g.life = minf(100.0, g.life + 14.0)
+    g.sounds.push(.Storm)
+}
+
+/// One step of the world.
+pub fn Game.step(mut g: Game, inp: Input, real: f32) {
+    // Time thickens while you choose, and when you die.
+    let pace: f32 = match g.phase {
+        .Mutate => 0.12,
+        .Dying | .Dead => 0.30,
+        _ => 1.0,
+    }
+    g.slow = ease(g.slow, pace, 7.0, real)
+    let dt = real * g.slow
+    g.time += dt
+    g.phase_t += real
+    g.zone_t += real
+    g.shake = maxf(0.0, g.shake - real * 2.2)
+    g.hurt = maxf(0.0, g.hurt - real * 1.6)
+    g.safe = maxf(0.0, g.safe - dt)
+    g.good_beat = maxf(0.0, g.good_beat - real * 3.0)
+    g.call_t = maxf(0.0, g.call_t - real)
+    g.shown += (g.score.to_f32() - g.shown) * minf(1.0, real * 9.0)
+    g.ax = inp.ax
+    g.ay = inp.ay
+    let zn = zone_blend(g.s)
+    let live = g.phase is .Play | .Mutate
+
+    // The heart races as you near it, and falters as it starves.
+    let want_bpm: f32 = match g.phase {
+        .Title => 58.0,
+        .Dying | .Dead => 22.0,
+        .Won => 74.0,
+        _ => zn.bpm + (if g.zone == ZONES - 1 { 24.0 * (1.0 - g.boss_hp / g.boss_full) } else { 0.0 }),
+    }
+    g.bpm = ease(g.bpm, want_bpm, 1.5, dt)
+    if g.phase != .Dead { g.beat_on(dt) }
+
+    let cruise = if g.phase == .Title { 9.0 } else if g.phase == .Won { 16.0 } else if live { zn.speed } else { 4.0 }
+    g.surge = maxf(0.0, g.surge - dt)
+    g.surge_cd = maxf(0.0, g.surge_cd - dt)
+    let rush = rapids(g.s)
+    cruise *= 1.0 + 0.55 * rush
+    let goal = cruise * (0.86 + 0.42 * g.squeeze) + (if g.surge > 0.0 { 40.0 } else { 0.0 })
+    g.speed = ease(g.speed, goal, 9.0, dt)
+    g.s += g.speed * dt
+
+    // The body follows the hand, with a little weight.
+    let room = room_at(g.s) - 1.35
+    // A fork: lean toward a branch and the blood carries you into it.
+    let split = split_at(g.s)
+    if split <= 0.0 {
+        g.side = 0.0
+        g.lane = 0.0
+    } else {
+        if g.side == 0.0 && split > zn.radius * 0.30 { g.side = if g.u < 0.0 { -1.0 } else { 1.0 } }
+        let step = g.speed * dt * 0.11
+        g.lane = clampf(g.lane + clampf(g.side - g.lane, -step, step), -1.0, 1.0)
+    }
+    let gu = g.ax * room / 0.72
+    let gv = g.ay * room / 0.72
+    if !live {
+        gu = (g.time * 0.5).sin() * room * 0.4
+        gv = (g.time * 0.37).cos() * room * 0.3
+    }
+    let rho = (gu * gu + gv * gv).sqrt()
+    if rho > room {
+        gu *= room / rho
+        gv *= room / rho
+    }
+    g.vu += ((gu - g.u) * 62.0 - g.vu * 13.0) * dt
+    g.vv += ((gv - g.v) * 62.0 - g.vv * 13.0) * dt
+    g.u += g.vu * dt
+    g.v += g.vv * dt
+    let out = (g.u * g.u + g.v * g.v).sqrt()
+    if out > room + 0.5 {
+        g.u *= (room + 0.5) / out
+        g.v *= (room + 0.5) / out
+    }
+
+    if g.phase == .Play {
+        let hit = g.on_beat()
+        g.fire_cd = maxf(0.0, g.fire_cd - dt)
+        g.seek()
+        if inp.fire_hit && hit && g.fire_cd <= 0.16 {
+            g.shoot(true)
+            g.fire_cd = 0.17
+            g.good_beat = 1.0
+        } else if (inp.fire || inp.fire_hit) && g.fire_cd <= 0.0 {
+            g.shoot(false)
+            g.fire_cd = 0.19
+        }
+        if inp.surge_hit && g.surge_cd <= 0.0 {
+            g.surge = 0.55
+            g.surge_cd = g.surge_rest() * (if hit { 0.5 } else { 1.0 })
+            g.sounds.push(.Surge)
+            if hit { g.good_beat = 1.0 }
+        }
+        if inp.storm_hit && g.storm >= 1.0 {
+            g.storm = 0.0
+            g.storm_wave = 0.0
+            g.shake = 0.8
+            g.sounds.push(.Storm)
+        }
+        g.life -= g.drain() * dt
+        if g.combo > 0 {
+            g.combo_t -= dt
+            if g.combo_t <= 0.0 { g.combo = 0 }
+        }
+        while g.next_wave < g.s + 88.0 && g.next_wave < zone_start(ZONES - 1) - 26.0 {
+            let at = g.next_wave
+            let used = g.lay(at)
+            let gap = maxf(4.0 - zone_at(at).to_f32() * 0.3 - g.level.to_f32() * 0.5, 1.5)
+            g.next_wave = at + used + gap
+        }
+    }
+    if g.storm_wave >= 0.0 {
+        let was = g.storm_wave
+        g.storm_wave += dt * 95.0
+        for i in 0..g.ents.len() {
+            let e = g.ents[i]
+            let ahead = e.s - g.s
+            if !e.dead && threat(e.kind) && e.wait <= 0.0 && ahead < g.storm_wave && ahead >= was - 3.0 {
+                if e.kind == .Boss {
+                    g.boss_hp -= 14.0
+                    e.flash = 1.0
+                    e.s += 1.0
+                    g.ents[i] = e
+                } else {
+                    e.dead = true
+                    g.ents[i] = e
+                    g.slay(e)
+                }
+            }
+        }
+        if g.storm_wave > 95.0 { g.storm_wave = -1.0 }
+    }
+    if g.phase != .Title {
+        g.move_bodies(dt)
+        g.strike()
+        if g.phase == .Play { g.touch(dt) }
+    }
+
+    // Plasma motes: the river you are riding.
+    if g.sparks.len() < 300 && g.rng.unit_f32() < dt * 52.0 {
+        let a = g.rng.unit_f32() * TAU
+        let k = zn.radius * g.rng.range_f32(0.25, 0.95)
+        let size = g.rng.range_f32(0.05, 0.13)
+        g.sparks.push(Spark { s: g.s + g.rng.range_f32(35.0, 75.0), u: a.cos() * k, v: a.sin() * k, vs: 2.0, vu: 0.0, vv: 0.0, age: 0.0, life: 9.0, size, c: zn.vein.scale(0.55) })
+    }
+    for i in 0..g.sparks.len() {
+        let p = g.sparks[i]
+        p.age += dt
+        p.s += p.vs * dt
+        p.u += p.vu * dt
+        p.v += p.vv * dt
+        let k = (-dt * 1.8).exp()
+        p.vu *= k
+        p.vv *= k
+        g.sparks[i] = p
+    }
+    let behind = g.s - 8.0
+    g.sparks.retain { p => p.age < p.life && p.s > behind }
+    g.ents.retain { e => !e.dead }
+    for p in mut g.pops {
+        p.age += real
+        p.v += real * 1.6
+        p.s += g.speed * dt * 0.8
+    }
+    g.pops.retain { p => p.age < 1.1 }
+
+    if live {
+        let z = zone_at(g.s)
+        if z != g.zone {
+            g.zone = z
+            g.zone_t = 0.0
+            g.life = minf(100.0, g.life + 10.0)
+            if z == ZONES - 1 {
+                g.boss_full = if g.level == 0 { 150.0 } else if g.level == 1 { 230.0 } else { 300.0 }
+                g.boss_hp = g.boss_full
+                g.boss_t = 0.0
+                g.wave_n = g.beats
+                g.put(.Boss, g.s + 60.0, 0.0, 0.0)
+                g.sounds.push(.Boss)
+            }
+            g.offer_genes()
+        }
+    }
+    if g.phase == .Play && g.zone == ZONES - 1 { g.boss_turn(dt) }
+    if g.phase == .Play && g.life <= 0.0 {
+        g.life = 0.0
+        g.phase = .Dying
+        g.phase_t = 0.0
+        g.splat += 2.0
+        g.sounds.push(.Flat)
+        if g.cause.is_empty() { g.cause = "starved of oxygen" }
+    }
+    if g.phase == .Dying && g.phase_t > 2.4 {
+        g.phase = .Dead
+        g.phase_t = 0.0
+    }
+}
+
+/// Everything the renderer needs to draw this moment.
+pub fn Game.scene(g: Game, cols: u64, rows: u64, mut slices: Vec<Slice>) -> Scene {
+    let cam = g.camera()
+    let w = (cols * SUB_X).to_f32()
+    let h = (rows * SUB_Y).to_f32()
+    let z0 = cam.at.z - 1.0
+    let wave = if g.storm_wave >= 0.0 { g.s + g.storm_wave } else { g.s - 6.0 + g.beat * 100.0 }
+    let force: f32 = if g.storm_wave >= 0.0 { 2.6 } else { 0.75 * (1.0 - g.beat) }
+    cut_vessel(mut slices, z0, force, wave)
+    let bodies: Vec<Body> = []
+    let glows: Vec<Glow> = []
+    let webs: Vec<Web> = []
+    let tears: Vec<Tear> = []
+    let px_per = h * 0.5 / cam.zoom
+    for e in g.ents {
+        if e.wait > 0.0 { continue }
+        let at = e.world()
+        match e.kind {
+            .Gate => {
+                if e.s > cam.at.z + 0.5 {
+                    webs.push(Web { s: e.s, cx: path_x(e.s), cy: path_y(e.s), hx: e.u, hy: e.v, hole: e.r, hurt: 0.0, flash: e.flash * 0.5, seed: e.seed })
+                }
+            }
+            .Wound => { tears.push(Tear { at, r: e.r * (0.55 + 0.45 * e.hp / e.full), age: e.age }) }
+            _ => {
+                let cx = e.ax.cos()
+                let sx = e.ax.sin()
+                let cy = e.ay.cos()
+                let sy = e.ay.sin()
+                let foe = threat(e.kind) && e.kind != .Boss
+                // Far enemies are drawn larger than life, and shrink to their true size as they near.
+                let big = if foe { (1.0 + 1.25 * smooth(14.0, 46.0, e.s - g.s)) * (0.35 + 0.65 * smooth(0.0, 0.8, e.born)) } else { 1.0 }
+                let b = Body {
+                    kind: e.kind, at, r: e.r * big * (1.0 + (if e.kind == .Red { g.squeeze * 0.10 } else { 0.0 })),
+                    bx: v3(cy, sx * sy, -cx * sy), by: v3(0.0, cx, sx), bz: v3(sy, -sx * cy, cx * cy),
+                    pose: Pose { age: e.age, seed: e.seed, open: e.open }, flash: e.flash, x0: 0.0, x1: 0.0, y0: 0.0, y1: 0.0,
+                }
+                if e.kind == .Boss || e.kind == .Bolt {
+                    b.bx = v3(1.0, 0.0, 0.0)
+                    b.by = v3(0.0, 1.0, 0.0)
+                    b.bz = v3(0.0, 0.0, 1.0)
+                }
+                if e.kind == .Sickle {
+                    // A blade spins flat toward you, so its crescent always shows.
+                    let a = e.age * 3.4 + e.seed
+                    let tip = 0.45 * (e.age * 1.7 + e.seed).sin()
+                    b.bx = v3(a.cos(), a.sin(), 0.0)
+                    b.by = v3(-a.sin() * tip, a.cos() * tip, 1.0).unit()
+                    b.bz = b.bx.cross(b.by)
+                }
+                // Nothing gets between the lens and you.
+                if e.s < g.s - 2.4 { continue }
+                if frame_body(cam, mut b, w, h) { bodies.push(b) }
+                let c = cam.project(at, w, h)
+                if c.z > 0.5 {
+                    if e.kind == .Bolt {
+                        let hot = e.power > 1.0
+                        // A comet: halo and a tail pointing back at you.
+                        for k in 0u64..5 {
+                            let q = v3(at.x - e.vu * 0.006 * k.to_f32(), at.y - e.vv * 0.006 * k.to_f32(), at.z - k.to_f32() * 0.9)
+                            let t = cam.project(q, w, h)
+                            if t.z > 1.5 {
+                                let fade = 1.0 - k.to_f32() * 0.19
+                                glows.push(Glow { x: t.x, y: t.y, rad: maxf(1.2, px_per / t.z * (if hot { 1.25 } else { 0.62 }) * fade), t: t.z, c: (if hot { v3(1.0, 0.85, 0.45) } else { v3(0.70, 0.85, 1.0) }).scale(0.55 * fade) })
+                            }
+                        }
+                    } else if e.kind == .Boss {
+                        glows.push(Glow { x: c.x, y: c.y, rad: px_per / c.z * 6.5 * (0.5 + e.open), t: c.z - 8.0, c: v3(0.9, 0.42, 0.12).scale(e.open * 0.55) })
+                    } else if e.kind == .Red {
+                        glows.push(Glow { x: c.x, y: c.y, rad: maxf(2.4, px_per / c.z * 2.1), t: c.z, c: v3(0.75, 0.04, 0.03).scale(0.55 + g.squeeze * 0.5) })
+                    } else if e.kind == .Platelet {
+                        glows.push(Glow { x: c.x, y: c.y, rad: maxf(2.4, px_per / c.z * 2.2), t: c.z, c: HELP.scale(0.40) })
+                    } else {
+                        // Enemies carry a faint light of their own colour, so they show from far off.
+                        glows.push(Glow { x: c.x, y: c.y, rad: maxf(3.0, px_per / c.z * e.r * big * 1.9), t: c.z, c: tint(e.kind).scale(0.26 + 0.9 * (1.0 - e.born)) })
+                    }
+                }
+            }
+        }
+    }
+    if g.phase is .Play | .Mutate | .Dying {
+        let at = v3(path_x(g.s) + g.off(), path_y(g.s) + g.v, g.s)
+        // Blinks while it cannot be hurt again.
+        if g.safe <= 0.0 || (g.time * 14.0).sin() > -0.4 {
+            let b = Body {
+                kind: .Hero, at, r: 0.78 * (1.0 + g.squeeze * 0.05), bx: v3(1.0, 0.0, 0.0), by: v3(0.0, 1.0, 0.0), bz: v3(0.0, 0.0, 1.0),
+                pose: Pose { age: g.time * 1.3, seed: 0.0, open: 0.0, lean_x: clampf(g.vu * 0.035, -0.7, 0.7), lean_y: clampf(g.vv * 0.035, -0.7, 0.7), stretch: smooth(0.0, 0.3, g.surge) },
+                flash: g.hurt * 0.7, x0: 0.0, x1: 0.0, y0: 0.0, y1: 0.0,
+            }
+            if frame_body(cam, mut b, w, h) { bodies.push(b) }
+        }
+        let c = cam.project(at, w, h)
+        if c.z > 0.5 {
+            let k = px_per / c.z
+            if g.surge > 0.0 { glows.push(Glow { x: c.x, y: c.y, rad: k * 3.6, t: c.z, c: HELP.scale(0.8 * smooth(0.0, 0.3, g.surge)) }) }
+            // Shields orbit as bright beads.
+            for i in 0..g.shield {
+                let a = g.time * 2.6 + i.to_f32() * TAU / g.shield.to_f32()
+                let q = cam.project(v3(at.x + a.cos() * 1.55, at.y + a.sin() * 1.55, at.z + (a * 2.0).sin() * 0.4), w, h)
+                glows.push(Glow { x: q.x, y: q.y, rad: maxf(1.6, k * 0.24), t: q.z - 1.0, c: HELP.scale(1.2) })
+            }
+        }
+    }
+    if g.phase == .Play && g.zone < ZONES - 1 {
+        // A trail of lights down the vessel shows the way, and bends through each web's hole.
+        let first = (g.s / 6.0).floor() * 6.0 + 6.0
+        for i in 0u64..10 {
+            let s = first + i.to_f32() * 6.0
+            let u: f32 = 0.0
+            let v: f32 = 0.0
+            for e in g.ents {
+                if e.kind == .Gate && !e.dead {
+                    let k = smooth(26.0, 4.0, (e.s - s).abs())
+                    u += e.u * k
+                    v += e.v * k
+                }
+            }
+            // Two trails where the vessel forks, until you have chosen.
+            let split = split_at(s)
+            for k in 0u64..(if split > 0.0 && g.side == 0.0 { 2 } else { 1 }) {
+                let way = if g.side != 0.0 { g.side } else if k == 0 { 1.0 } else { -1.0 }
+                let c = cam.project(v3(path_x(s) + way * split + u, path_y(s) + v, s), w, h)
+                if c.z > 1.0 {
+                    let k = smooth(7.0, 13.0, s - g.s) * smooth(54.0, 24.0, s - g.s)
+                    glows.push(Glow { x: c.x, y: c.y, rad: clampf(px_per / c.z * 0.42, 2.0, 9.0), t: c.z, c: v3(0.8, 0.9, 1.0).scale(k * (1.3 + 1.2 * g.squeeze)) })
+                }
+            }
+        }
+    }
+    for p in g.sparks {
+        let at = v3(path_x(p.s) + p.u, path_y(p.s) + p.v, p.s)
+        let c = cam.project(at, w, h)
+        if c.z > 1.2 && c.x > -4.0 && c.x < w + 4.0 && c.y > -4.0 && c.y < h + 4.0 {
+            let fade = sat((p.life - p.age) * 3.0) * smooth(80.0, 30.0, c.z)
+            glows.push(Glow { x: c.x, y: c.y, rad: clampf(px_per / c.z * p.size * 1.8, 0.85, 9.0), t: c.z, c: p.c.scale(fade) })
+        }
+    }
+    let weak = sat(1.0 - g.life / 32.0)
+    let gone: f32 = if g.phase is .Dying | .Dead { 1.0 } else if g.phase is .Play | .Mutate { weak * 0.3 } else { 0.0 }
+    let win = if g.phase == .Won { smooth(0.0, 1.5, g.phase_t) } else { 0.0 }
+    let zn = zone_blend(g.s)
+    if win > 0.0 {
+        // The heart takes hold again: the whole chamber lights.
+        zn.fog = zn.fog.lerp(v3(1.0, 0.24, 0.12), win * (0.35 + 0.5 * g.squeeze))
+        zn.wall = zn.wall.lerp(v3(1.0, 0.20, 0.14), win)
+    }
+    let dim: f32 = match g.phase {
+        .Title => 0.62,
+        .Mutate => mix(1.3, 0.55, smooth(0.0, 0.4, g.phase_t)),
+        .Dead => 0.55,
+        .Dying => mix(1.3, 0.55, sat(g.phase_t / 2.4)),
+        _ => 1.38,
+    }
+    Scene {
+        cam, z0, slices: slices.clone(), zone: zn, bodies: move bodies, glows: move glows, webs: move webs, tears: move tears, time: g.time,
+        beat: g.squeeze, pallor: gone * 0.62, vignette: gone * (0.55 + 0.45 * g.squeeze), hurt: g.hurt * 0.9, rush: smooth(0.0, 0.3, g.surge),
+        exposure: dim * (0.94 + g.squeeze * 0.16) + (if g.storm_wave >= 0.0 { 0.25 } else { 0.0 }),
+    }
+}
+
+test "you never leave the part of the screen the display keeps clear" {
+    let g = Game.new(3)
+    g.begin(1)
+    for z in 0u64..ZONES {
+        g.s = zone_start(z) + 60.0
+        let room = zone_blend(g.s).radius - 0.85
+        for k in 0u64..16 {
+            let a = k.to_f32() * TAU / 16.0
+            g.u = a.cos() * room
+            g.v = a.sin() * room
+            let p = g.camera().project(v3(path_x(g.s) + g.u, path_y(g.s) + g.v, g.s), 320.0, 192.0)
+            assert p.z > 0.0
+            assert p.y > 20.0 && p.y < 166.0
+            assert p.x > 40.0 && p.x < 280.0
+        }
+    }
+}
+
+test "a fork carries you into the branch you lean toward, and brings you back" {
+    for way in 0u64..2 {
+        let lean: f32 = if way == 0 { -0.5 } else { 0.5 }
+        let g = Game.new(5)
+        g.begin(0)
+        g.met = [true, true, true, true, true]
+        let from = next_fork(g.s) ?? 0.0
+        let deep: f32 = 0.0
+        for _ in 0u64..6000 {
+            g.life = 100.0
+            g.ents.clear()
+            g.step(Input { ax: lean }, 0.0083333)
+            let split = split_at(g.s)
+            // Always inside flesh: never in the wall that parts the branches.
+            let x = g.off()
+            let near = if x > 0.0 { x - split } else { x + split }
+            if split > zone(0).radius { assert (near * near + g.v * g.v).sqrt() < room_at(g.s) }
+            if split > deep {
+                deep = split
+            }
+            if g.s > from + 75.0 && g.s < from + 80.0 { assert g.side == (if way == 0 { -1.0 } else { 1.0 }) && g.lane == g.side }
+            if g.s > from + FORK_LEN + 5.0 { break }
+        }
+        assert deep > zone(0).radius * 1.5
+        assert g.side == 0.0 && g.lane == 0.0
+    }
+}
+
+test "enemies come out close enough to be made out, in plain sight" {
+    let g = Game.new(8)
+    g.begin(1)
+    let hidden: Vec<u32> = []
+    let came: u64 = 0
+    for _ in 0u64..4000 {
+        for e in g.ents { if e.wait > 0.0 && !e.rear { hidden.push(e.mark) } }
+        g.life = 100.0
+        g.step(Input {}, 0.0083333)
+        for e in g.ents {
+            if e.wait > 0.0 || e.rear { continue }
+            for m in hidden {
+                if m == e.mark {
+                    came += 1
+                    assert e.s - g.s < 50.0
+                    let p = g.camera().project(e.world(), 768.0, 392.0)
+                    assert p.x > 0.0 && p.x < 768.0
+                    break
+                }
+            }
+        }
+        hidden.clear()
+    }
+    assert came > 10
+}
+
+test "one that comes from behind cannot hurt you until it has turned" {
+    let g = Game.new(8)
+    g.begin(2)
+    g.next_wave = 100000.0
+    g.shield = 0
+    g.stalk(.Virion, g.s + 3.0, 1.0)
+    let passed = false
+    for _ in 0u64..600 {
+        g.step(Input {}, 0.0083333)
+        if g.ents.len() == 0 { continue }
+        if g.ents[0].rear { assert g.hits == 0 } else { passed = true }
+        if passed { break }
+    }
+    assert passed
+    assert g.ents[0].s - g.s > 20.0
+}

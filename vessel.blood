@@ -1,0 +1,239 @@
+/// The blood vessel: a winding centre line, a pulsing radius, and living-tissue wall texture.
+namespace sanguine
+
+pub const TEX: u64 = 512
+pub const SLICE_STEP: f32 = 0.25
+
+/// One wall texel: height, slopes along the angle and the length, and how much is blood vessel.
+@derive(Copy)
+pub struct Texel { pub h: f32, pub du: f32, pub dv: f32, pub vein: f32 }
+
+/// The vessel cut at one depth.
+@derive(Copy)
+pub struct Slice { pub x: f32, pub y: f32, pub r: f32, pub fa: f32, pub fb: f32, pub glow: f32, pub split: f32 }
+
+@derive(Copy)
+pub struct Zone {
+    pub radius: f32
+    pub bpm: f32
+    pub speed: f32
+    pub length: f32
+    pub fold: f32
+    pub ribs: f32
+    pub wall: V3
+    pub vein: V3
+    pub fog: V3
+}
+
+pub const ZONES: u64 = 6
+
+pub fn zone_name(i: u64) -> str {
+    match i {
+        0 => "CAPILLARY",
+        1 => "VENA CAVA",
+        2 => "PULMONARY ARTERY",
+        3 => "AORTA",
+        4 => "CORONARY",
+        _ => "THE HEART",
+    }
+}
+
+pub fn zone_line(i: u64) -> str {
+    match i {
+        0 => "narrow, warm, hungry",
+        1 => "spent blood, running dark",
+        2 => "the lungs breathe it red again",
+        3 => "the great river",
+        4 => "the heart's own supply is choking",
+        _ => "break the clot. bring it back.",
+    }
+}
+
+/// Walls are cool and dark everywhere, so what is red, cyan or an enemy's colour stands out.
+/// `fog` is the light at the far end: the way to go.
+pub fn zone(i: u64) -> Zone {
+    match i {
+        0 => Zone { radius: 6.6, bpm: 72.0, speed: 15.0, length: 620.0, fold: 0.10, ribs: 0.10, wall: v3(0.20, 0.25, 0.62), vein: v3(0.26, 0.40, 0.80), fog: v3(0.13, 0.18, 0.36) },
+        1 => Zone { radius: 8.4, bpm: 80.0, speed: 17.0, length: 760.0, fold: 0.16, ribs: 0.05, wall: v3(0.36, 0.17, 0.56), vein: v3(0.55, 0.26, 0.80), fog: v3(0.20, 0.12, 0.32) },
+        2 => Zone { radius: 8.0, bpm: 92.0, speed: 20.0, length: 820.0, fold: 0.07, ribs: 0.16, wall: v3(0.10, 0.40, 0.46), vein: v3(0.18, 0.62, 0.66), fog: v3(0.09, 0.24, 0.28) },
+        3 => Zone { radius: 10.0, bpm: 104.0, speed: 25.0, length: 980.0, fold: 0.05, ribs: 0.12, wall: v3(0.30, 0.34, 0.50), vein: v3(0.42, 0.50, 0.78), fog: v3(0.19, 0.21, 0.30) },
+        4 => Zone { radius: 7.4, bpm: 118.0, speed: 21.0, length: 820.0, fold: 0.24, ribs: 0.10, wall: v3(0.40, 0.30, 0.44), vein: v3(0.58, 0.42, 0.70), fog: v3(0.22, 0.16, 0.26) },
+        _ => Zone { radius: 13.0, bpm: 132.0, speed: 13.0, length: 100000.0, fold: 0.18, ribs: 0.07, wall: v3(0.44, 0.12, 0.36), vein: v3(0.70, 0.20, 0.55), fog: v3(0.24, 0.08, 0.22) },
+    }
+}
+
+/// Where zone `i` begins.
+pub fn zone_start(i: u64) -> f32 {
+    let at: f32 = 0.0
+    for k in 0..i { at += zone(k).length }
+    at
+}
+
+/// The zone at `s`, and the look of the vessel there, blended across each border.
+pub fn zone_at(s: f32) -> u64 {
+    let end: f32 = 0.0
+    for i in 0..ZONES {
+        end += zone(i).length
+        if s < end { return i }
+    }
+    ZONES - 1
+}
+
+pub fn zone_blend(s: f32) -> Zone {
+    let i = zone_at(s)
+    let a = zone(i)
+    if i + 1 >= ZONES { return a }
+    let k = smooth(-45.0, 0.0, s - zone_start(i + 1))
+    if k <= 0.0 { return a }
+    let b = zone(i + 1)
+    Zone {
+        radius: mix(a.radius, b.radius, k), bpm: mix(a.bpm, b.bpm, k), speed: mix(a.speed, b.speed, k), length: a.length,
+        fold: mix(a.fold, b.fold, k), ribs: mix(a.ribs, b.ribs, k),
+        wall: a.wall.lerp(b.wall, k), vein: a.vein.lerp(b.vein, k), fog: a.fog.lerp(b.fog, k),
+    }
+}
+
+pub fn path_x(s: f32) -> f32 { (s * 0.017).sin() * 16.0 + (s * 0.041 + 1.3).sin() * 3.6 }
+pub fn path_y(s: f32) -> f32 { (s * 0.021 + 0.7).sin() * 9.0 + (s * 0.053).sin() * 2.2 }
+
+/// How hard the vessel is turning sideways at `s`, for leaning into the bend.
+pub fn bend_x(s: f32) -> f32 { path_x(s + 14.0) - 2.0 * path_x(s) + path_x(s - 14.0) }
+
+/// Where in each zone the vessel forks in two, and how long the two branches run side by side.
+pub const FORKS: [f32; 2] = [0.26, 0.70]
+pub const FORK_LEN: f32 = 150.0
+pub const FORK_OPEN: f32 = 46.0
+
+/// The fork at or after `s`: where it starts, or nothing before the heart.
+pub fn next_fork(s: f32) -> Option<f32> {
+    let at: f32 = 0.0
+    for i in 0..ZONES - 1 {
+        let len = zone(i).length
+        for k in FORKS {
+            let from = at + len * k
+            if from + FORK_LEN > s { return .Some(from) }
+        }
+        at += len
+    }
+    .None
+}
+
+/// How far each branch lies to the side of the middle. Zero where the vessel is one.
+pub fn split_at(s: f32) -> f32 {
+    let i = zone_at(s)
+    if i + 1 >= ZONES { return 0.0 }
+    let z = zone(i)
+    let start = zone_start(i)
+    for k in FORKS {
+        let d = s - start - z.length * k
+        if d > 0.0 && d < FORK_LEN { return z.radius * 1.55 * smooth(0.0, FORK_OPEN, d) * smooth(FORK_LEN, FORK_LEN - FORK_OPEN, d) }
+    }
+    0.0
+}
+
+/// Clear radius around the middle of the vessel, or of either branch, at `s`.
+pub fn room_at(s: f32) -> f32 {
+    let r = zone_blend(s).radius
+    r * (1.0 - 0.12 * sat(split_at(s) / r)) * (1.0 - 0.24 * rapids(s))
+}
+
+/// 0..1 where plaque narrows the vessel and the blood shoots through: the rapids.
+pub fn rapids(s: f32) -> f32 {
+    let i = zone_at(s)
+    if i + 1 >= ZONES { return 0.0 }
+    let d = s - zone_start(i) - zone(i).length * 0.55
+    smooth(-34.0, 0.0, d) * smooth(74.0, 40.0, d)
+}
+
+pub fn cut_slice(s: f32, beat_wave: f32, wave_s: f32) -> Slice {
+    let z = zone_blend(s)
+    // The pressure wave: a bulge of blood racing down the vessel after every beat.
+    let w = (s - wave_s) * 0.14
+    let bulge = (-w * w).exp() * beat_wave
+    let ring = (s * 0.9).sin()
+    let split = split_at(s)
+    let apart = sat(split / z.radius)
+    let fold = z.fold * z.radius * 0.5 * (1.0 - apart)
+    let r = z.radius * (1.0 - 0.12 * apart) * (1.0 - 0.24 * rapids(s)) * (1.0 + 0.09 * (s * 0.11).sin() + 0.05 * (s * 0.043 + 2.0).sin() + bulge * 0.10) + ring * ring * ring * z.ribs * z.radius * 0.35
+    Slice {
+        x: path_x(s), y: path_y(s), r,
+        fa: (s * 0.21).cos() * fold, fb: (s * 0.17 + 1.0).sin() * fold,
+        glow: bulge, split,
+    }
+}
+
+priv fn lattice(u: u64, v: u64, period_u: u64, period_v: u64, seed: u32) -> f32 {
+    hash01((u % period_u).to_u32(), (v % period_v).to_u32() + seed)
+}
+
+/// Value noise that wraps every `pu` by `pv` lattice cells.
+priv fn wrap_noise(x: f32, y: f32, pu: u64, pv: u64, seed: u32) -> f32 {
+    let xi = x.floor()
+    let yi = y.floor()
+    let fx = x - xi
+    let fy = y - yi
+    let u = fx * fx * (3.0 - 2.0 * fx)
+    let v = fy * fy * (3.0 - 2.0 * fy)
+    let a = xi.to_u64()
+    let b = yi.to_u64()
+    mix(
+        mix(lattice(a, b, pu, pv, seed), lattice(a + 1, b, pu, pv, seed), u),
+        mix(lattice(a, b + 1, pu, pv, seed), lattice(a + 1, b + 1, pu, pv, seed), u), v,
+    )
+}
+
+/// Grows the endothelium: stretched Voronoi cells, lumps, and branching capillaries on top.
+pub fn grow_tissue() -> Vec<Texel> {
+    let n = TEX.to_f32()
+    let height: Vec<f32> = Vec.with_capacity(TEX * TEX)
+    let veins: Vec<f32> = Vec.with_capacity(TEX * TEX)
+    for j in 0..TEX {
+        for i in 0..TEX {
+            let u = i.to_f32() / n
+            let v = j.to_f32() / n
+            let warp = wrap_noise(u * 8.0, v * 8.0, 8, 8, 77) - 0.5
+            // Voronoi with 40 cells around and 20 along: cells stretched by the flow.
+            let gx = u * 40.0 + warp * 1.6 + 40.0
+            let gy = v * 20.0 + warp * 1.1 + 20.0
+            let cx = gx.floor()
+            let cy = gy.floor()
+            let d1: f32 = 9.0
+            let d2: f32 = 9.0
+            for oy in 0u64..3 {
+                for ox in 0u64..3 {
+                    let kx = cx.to_u64() + ox - 1
+                    let ky = cy.to_u64() + oy - 1
+                    let hx = lattice(kx, ky, 40, 20, 500)
+                    let hy = lattice(kx, ky, 40, 20, 900)
+                    let dx = kx.to_f32() + hx - gx
+                    let dy = ky.to_f32() + hy - gy
+                    let d = dx * dx + dy * dy
+                    if d < d1 {
+                        d2 = d1
+                        d1 = d
+                    } else if d < d2 { d2 = d }
+                }
+            }
+            let edge = smooth(0.0, 0.32, d2.sqrt() - d1.sqrt())
+            let lump = wrap_noise(u * 6.0, v * 6.0, 6, 6, 11) * 0.6 + wrap_noise(u * 17.0, v * 17.0, 17, 17, 12) * 0.28
+                + wrap_noise(u * 47.0, v * 47.0, 47, 47, 13) * 0.12
+            let n1 = (wrap_noise(u * 5.0 + warp * 0.6, v * 5.0 + warp, 5, 5, 31) - 0.5).abs()
+            let n2 = (wrap_noise(u * 12.0 + warp, v * 12.0, 12, 12, 32) - 0.5).abs()
+            let vein = maxf(1.0 - n1 * 13.0, (1.0 - n2 * 11.0) * 0.6)
+            veins.push(sat(vein))
+            height.push(edge * 0.50 + lump * 0.62 + sat(vein) * 0.22)
+        }
+    }
+    let out: Vec<Texel> = Vec.with_capacity(TEX * TEX)
+    for j in 0..TEX {
+        for i in 0..TEX {
+            let h = height[j * TEX + i]
+            out.push(Texel {
+                h, vein: veins[j * TEX + i],
+                du: height[j * TEX + (i + 1) % TEX] - height[j * TEX + (i + TEX - 1) % TEX],
+                dv: height[((j + 1) % TEX) * TEX + i] - height[((j + TEX - 1) % TEX) * TEX + i],
+            })
+        }
+    }
+    out
+}

@@ -1,0 +1,76 @@
+# SANGUINE
+
+You are one white blood cell. **Reach the heart before it stops.**
+
+![Red cells and a yellow sickle cell ahead in a violet vessel](docs/play.png)
+
+Everything on screen is text characters, everything is blood, and every line of the game is written
+in [Blood](https://github.com/anomalyco/blood). It opens a window of its own and draws every
+character itself, so it needs no terminal, no font and no library, on Linux, macOS or Windows.
+
+## Play
+
+Take the file for your system from the [latest release](../../releases/latest):
+
+| | |
+|---|---|
+| **Windows** 10, 11 | `sanguine-windows-x64.exe`: double-click it. If SmartScreen stops it, *More info*, *Run anyway* |
+| **macOS** on Apple silicon | `sanguine-macos-arm64.zip`: unzip, then right-click *Sanguine*, *Open*. If macOS refuses, allow it in *System Settings*, *Privacy & Security* |
+| **Linux** x64, arm64 | `sanguine-linux-x64` or `-arm64`: `chmod +x` it and run it. Any desktop, X11 or Wayland |
+
+The game is not signed, which is why Windows and macOS ask. To build it yourself, with
+[Blood](https://github.com/anomalyco/blood) installed:
+
+    blood build -o sanguine
+    ./sanguine            # --window: not the whole screen, --mute: no sound
+
+`+` and `-` change the size of the characters while you play, and F11 leaves or fills the screen.
+
+## Colours
+
+| | |
+|---|---|
+| **White** | you, and the trail of lights that shows the way |
+| **Red** | red cells: oxygen, grab them |
+| **Cyan** | help: platelets, your shields, the way through a web |
+| **Yellow, green, magenta, orange** | enemies, each with a pointer over it: shoot |
+
+| | |
+|---|---|
+| Mouse, or WASD / arrows | steer and aim |
+| Click or Space | fire an antibody; hold to keep firing |
+| Right click, Shift or E | surge: dash through anything, unhurt |
+| F or middle click | storm, when charged |
+| 1 2 3 or click | choose a difficulty or a mutation |
+| P, M, Esc | hold your breath, sound, leave |
+
+## How it works
+
+- Your oxygen always drains. **Red cells** refill it. Run out and the heart stops.
+- **Play on the beat.** The ring around your aim closes on every heartbeat. A fresh click as it
+  shuts sends a piercing shot worth far more.
+- **Enemies hatch from the walls** once you can see them, in wheels, corkscrews, shears and nests.
+  Some let you pass and come up from behind: an arrow at the screen's edge shows the side.
+- **The vessel forks.** Lean toward a branch and the blood takes you in: one is full of oxygen, the
+  other has shields with hunters around them. In the rapids you go half as fast again.
+- **Platelets** become shields. **Fibrin webs** block the vessel: go through the hole.
+- After each vessel you divide, and keep one of three mutations.
+- The Embolus blocks the heart. Its mouth opens on the beat.
+
+Your rank at the end is a blood type. O- is the rarest.
+
+## Inside
+
+- `render.blood` traces eight rays per character through a raymarched vessel, on every core.
+- `glyph.blood` picks the character whose *shape* best fits what those rays saw.
+- `typeface.blood` is the font: ninety-five characters as pen strokes, inked at whatever size is asked.
+- `screen.blood` turns characters into pixels.
+- `window.blood` is the window. Behind it, `x11.blood` speaks the X11 protocol down its socket,
+  `win32.blood` calls user32 and gdi32, and `appkit.blood` sends messages to AppKit.
+- `sound.blood` synthesizes every sound, for winmm, Core Audio, or a Linux player (`pacat`, `pw-cat`
+  or `aplay`; silent if there is none).
+- `glass.blood` runs the blood on the lens, and `game.blood` is the rules.
+- `lab.blood` plays the game by itself:
+
+      blood run --release sanguine.lab.main -- balance 24
+      blood run --release sanguine.lab.main -- pace 1        # how busy each vessel is
