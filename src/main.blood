@@ -107,11 +107,16 @@ priv fn hover_of(g: Game, cols: u64, rows: u64, h: Hands) -> i64 {
     -1
 }
 
+/// Whether words can be read at this size: spread over nine characters each, or in characters large
+/// enough to be read one by one.
+priv fn legible(w: u64, h: u64, cell: u64) -> bool { cell >= 6 || (w / cell >= 230 && h / (cell * 2) >= 64) }
+
 /// The narrowest and widest character this window can take, in pixels, with at most `many` of them.
 priv fn cell_range(w: u64, h: u64, many: u64) -> (u64, u64) {
     let most = std.num.max(std.num.min(w / 80, h / 48), 2)
     let least: u64 = 3
     while (w / least) * (h / (least * 2)) > many { least += 1 }
+    while least < most && !legible(w, h, least) { least += 1 }
     (std.num.min(least, most), most)
 }
 
@@ -125,7 +130,37 @@ const MANY: u64 = 250_000
 priv fn cell_for(w: u64, h: u64, size: u64, ease_off: u64) -> u64 {
     let (least, most) = cell_range(w, h, if size == 0 { EASY } else { MANY })
     let want = if size == 0 { (h + 135) / 270 + ease_off } else { size }
-    std.num.min(std.num.max(want, least), most)
+    let cell = std.num.min(std.num.max(want, least), most)
+    while cell < most && !legible(w, h, cell) { cell += 1 }
+    cell
+}
+
+/// The next size up or down from `cell` that can be read, or `cell` when there is none.
+priv fn next_size(w: u64, h: u64, cell: u64, up: bool) -> u64 {
+    let (least, most) = cell_range(w, h, MANY)
+    let c = cell
+    while if up { c < most } else { c > least } {
+        c = if up { c + 1 } else { c - 1 }
+        if legible(w, h, c) { return c }
+    }
+    cell
+}
+
+test "words can be read at every size a player can reach, and every step changes something" {
+    let windows: [(u64, u64); 7] = [(640, 480), (700, 500), (952, 506), (1280, 720), (1920, 1080), (2560, 1440), (3840, 2160)]
+    for s in windows {
+        for ease in 0u64..5 { assert legible(s.0, s.1, cell_for(s.0, s.1, 0, ease)) }
+        for up in [true, false] {
+            let cell = cell_for(s.0, s.1, 0, 0)
+            for _ in 0u64..40 {
+                let to = next_size(s.0, s.1, cell, up)
+                assert legible(s.0, s.1, to) && cell_for(s.0, s.1, to, 0) == to
+                cell = to
+            }
+            let (least, most) = cell_range(s.0, s.1, MANY)
+            assert cell == (if up { most } else { least })
+        }
+    }
 }
 
 /// Runs until the player leaves. With `trial` above 0 it plays by itself for that many seconds and
@@ -196,9 +231,8 @@ priv fn play(mut win: Window, cues: std.sync.Channel<Cue>, trial: f32, had: Opti
                 hands.my = rows.to_f32() * (0.5 + 0.15 * (t * 0.9).cos())
             }
         }
-        let (least, most) = cell_range(win.w, win.h, MANY)
-        if hands.grow > 0 { o.size = std.num.min(cell + 1, most) }
-        if hands.grow < 0 { o.size = std.num.max(cell - 1, least) }
+        let (least, _) = cell_range(win.w, win.h, MANY)
+        if hands.grow != 0 { o.size = next_size(win.w, win.h, cell, hands.grow > 0) }
 
         // The options menu takes the hands to itself while it is open.
         let button = g.phase == .Title || paused
@@ -231,7 +265,7 @@ priv fn play(mut win: Window, cues: std.sync.Channel<Cue>, trial: f32, had: Opti
                 match row {
                     0 => {
                         // Automatic sits below the smallest.
-                        if up { o.size = if o.size == 0 { least } else { std.num.min(cell + 1, most) } } else { o.size = if o.size == 0 || cell <= least { 0 } else { cell - 1 } }
+                        if up { o.size = if o.size == 0 { least } else { next_size(win.w, win.h, cell, true) } } else { o.size = if o.size == 0 || cell <= least { 0 } else { next_size(win.w, win.h, cell, false) } }
                     }
                     1 => if !silent {
                         o.volume = if up { std.num.min(o.volume + 1, 10) } else { o.volume.saturating_sub(1) }
