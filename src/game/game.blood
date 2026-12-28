@@ -103,6 +103,8 @@ pub struct Game {
     pub zone: u64
     pub zone_t: f32
     pub shake: f32
+    /// How much of a shake the player wants to see, up to 1.
+    pub sway: f32 = 1.0
     pub hurt: f32
     /// Blood thrown onto the lens since the caller last looked.
     pub splat: f32
@@ -189,7 +191,7 @@ priv fn drift(v: f32, most: f32) -> f32 {
 pub fn Game.camera(g: Game) -> Camera {
     let back = 7.0 + 2.2 * smooth(0.0, 0.5, g.surge)
     let cs = g.s - back
-    let jolt = g.shake * g.shake
+    let jolt = g.shake * g.shake * g.sway
     let cu = g.u - drift(g.u, 3.4)
     let cv = g.v - drift(g.v, 1.45)
     // It rides above and behind you, so you never cover what is coming, but stays inside the wall.

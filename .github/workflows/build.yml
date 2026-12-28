@@ -82,7 +82,7 @@ jobs:
           <key>CFBundleIdentifier</key><string>blood.sanguine</string>
           <key>CFBundleName</key><string>Sanguine</string>
           <key>CFBundlePackageType</key><string>APPL</string>
-          <key>CFBundleShortVersionString</key><string>0.2.0</string>
+          <key>CFBundleShortVersionString</key><string>0.2.1</string>
           <key>NSHighResolutionCapable</key><true/>
           </dict></plist>
           P
@@ -96,10 +96,11 @@ jobs:
             sleep 7; screencapture -x shots/macos$how-play.png || true
             wait $P
           done
-          # Real key presses: 2 to start, P to hold, P, Esc to the title, Esc to leave.
+          # Real key presses: O for the options, down, left, Esc, 2 to start, P to hold, P, Esc to the title, Esc to leave.
           ./Sanguine.app/Contents/MacOS/sanguine --window & P=$!
           press() { osascript -e "tell application \"System Events\" to key code $1"; sleep 1; }
-          sleep 3; press 19; sleep 1; press 35; screencapture -x shots/macos-keys.png
+          sleep 3; press 31; press 125; press 123; screencapture -x shots/macos-options.png; press 53
+          press 19; sleep 1; press 35; screencapture -x shots/macos-keys.png
           press 35; press 53; press 53; sleep 1
           if kill -0 $P 2>/dev/null; then echo "::warning::the keys did not reach the game"; kill $P; else wait $P; echo "keys reached the game"; fi
       - uses: actions/upload-artifact@v5

@@ -93,6 +93,7 @@ priv fn win32_act(vk: u64, scan: u64, far: bool) -> Act {
     match vk {
         0x4d => return .Mute,
         0x50 => return .Pause,
+        0x4f => return .Options,
         0xbb | 0x6b => return .Bigger,
         0xbd | 0x6d => return .Smaller,
         0x7a => return .Full,

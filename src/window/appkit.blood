@@ -129,6 +129,7 @@ priv fn appkit_act(code: u64) -> Act {
         3 => .Storm,
         46 => .Mute,
         35 => .Pause,
+        31 => .Options,
         36 | 76 => .Enter,
         53 => .Escape,
         18 => .One,

@@ -5,11 +5,11 @@ namespace sanguine
 
 /// What a key means here. Movement goes by where a key sits, so it fits the hand on any layout.
 @derive(Copy, Eq, Show)
-pub enum Act { None, Left, Right, Up, Down, Fire, Surge, Storm, Mute, Pause, Enter, Escape, One, Two, Three, Bigger, Smaller, Full }
+pub enum Act { None, Left, Right, Up, Down, Fire, Surge, Storm, Mute, Pause, Enter, Escape, One, Two, Three, Bigger, Smaller, Full, Options }
 
 priv fn Act.bit(a: Act) -> u8 {
-    let all: [Act; 18] = [.None, .Left, .Right, .Up, .Down, .Fire, .Surge, .Storm, .Mute, .Pause, .Enter, .Escape, .One, .Two, .Three, .Bigger, .Smaller, .Full]
-    for i in 0u64..18 { if all[i] == a { return i.to_u8() } }
+    let all: [Act; 19] = [.None, .Left, .Right, .Up, .Down, .Fire, .Surge, .Storm, .Mute, .Pause, .Enter, .Escape, .One, .Two, .Three, .Bigger, .Smaller, .Full, .Options]
+    for i in 0u64..19 { if all[i] == a { return i.to_u8() } }
     0
 }
 

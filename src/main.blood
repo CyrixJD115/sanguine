@@ -28,6 +28,10 @@ struct Hands {
     right: bool = false
     up: bool = false
     lower: bool = false
+    /// Steps through the menu: right and down are more.
+    across: i64 = 0
+    along: i64 = 0
+    options: bool = false
 }
 
 /// Takes in one happening. `left`, `top` and `cw` say where the characters lie in the window.
@@ -47,6 +51,11 @@ priv fn Hands.hear(mut h: Hands, what: Happening, left: f32, top: f32, cw: f32) 
             }
             if !on { return }
             match act {
+                .Left => { h.across -= 1 }
+                .Right => { h.across += 1 }
+                .Up => { h.along -= 1 }
+                .Down => { h.along += 1 }
+                .Options => { h.options = true }
                 .Surge => { h.surge_hit = true }
                 .Storm => { h.storm_hit = true }
                 .Mute => { h.mute = true }
@@ -88,29 +97,6 @@ priv fn Hands.hear(mut h: Hands, what: Happening, left: f32, top: f32, cw: f32) 
     }
 }
 
-priv fn best_path() -> Option<str> needs { std.sys.Env } {
-    if std.os.target() is .Windows && std.sys.Env.var("LOCALAPPDATA") is .Some(d) { return .Some(std.path.join(d, "sanguine")) }
-    if std.sys.Env.var("XDG_DATA_HOME") is .Some(d) && d.len() > 0 { return .Some(std.path.join(d, "sanguine")) }
-    if std.sys.Env.var("HOME") is .Some(d) { return .Some(std.path.join(d, ".local/share/sanguine")) }
-    .None
-}
-
-priv fn load_best() -> u64 needs { std.sys.Env, std.sys.Fs } {
-    let .Some(dir) = best_path() else { return 0 }
-    let text = std.sys.Fs.read_text(std.path.join(dir, "best")) ?? "0"
-    std.num.parse_u64(text.trim()) ?? 0
-}
-
-/// A lost high score is not worth interrupting anyone for, so failures only skip the save.
-priv fn save_best(n: u64) -> bool needs { std.sys.Env, std.sys.Fs } {
-    let .Some(dir) = best_path() else { return false }
-    try {
-        std.sys.Fs.make_dir_all(dir)?
-        std.sys.write_text(std.path.join(dir, "best"), "$n\n")?
-        true
-    } catch { std.sys.IoError { .. } => false }
-}
-
 priv fn hover_of(g: Game, cols: u64, rows: u64, h: Hands) -> i64 {
     if g.phase is .Title | .Mutate {
         for i in 0u64..3 {
@@ -121,27 +107,43 @@ priv fn hover_of(g: Game, cols: u64, rows: u64, h: Hands) -> i64 {
     -1
 }
 
-/// How wide a character is, in pixels: small enough for 270 rows of half-characters down the
-/// screen, whatever the screen, and never so large that the game does not fit.
-priv fn cell_for(w: u64, h: u64, zoom: i64) -> u64 {
-    let want = ((h + 135) / 270).to_i64() + zoom
-    let most = std.num.min(w / 80, h / 48).to_i64()
-    // Past this many characters even many cores fall behind.
-    let least: i64 = 3
-    while (w / least.to_u64()) * (h / (least.to_u64() * 2)) > 100_000 { least += 1 }
-    std.num.max(std.num.min(std.num.max(want, least), most), 2).to_u64()
+/// The narrowest and widest character this window can take, in pixels, with at most `many` of them.
+priv fn cell_range(w: u64, h: u64, many: u64) -> (u64, u64) {
+    let most = std.num.max(std.num.min(w / 80, h / 48), 2)
+    let least: u64 = 3
+    while (w / least) * (h / (least * 2)) > many { least += 1 }
+    (std.num.min(least, most), most)
+}
+
+/// The most characters the game chooses by itself, and the most a player may ask for.
+const EASY: u64 = 100_000
+const MANY: u64 = 250_000
+
+/// How wide a character is, in pixels. With `size` 0 that is small enough for 270 rows of
+/// half-characters down the screen, whatever the screen, and `ease_off` larger on a slow machine.
+/// It is never so large that the game does not fit.
+priv fn cell_for(w: u64, h: u64, size: u64, ease_off: u64) -> u64 {
+    let (least, most) = cell_range(w, h, if size == 0 { EASY } else { MANY })
+    let want = if size == 0 { (h + 135) / 270 + ease_off } else { size }
+    std.num.min(std.num.max(want, least), most)
 }
 
 /// Runs until the player leaves. With `trial` above 0 it plays by itself for that many seconds and
 /// says how it went, which is how it is tested on systems with nobody in front of them.
-priv fn play(mut win: Window, cues: std.sync.Channel<Cue>, trial: f32) needs { std.os.Libc, Shared, User, Mac, std.tasks.Tasks, std.sys.Env, std.sys.Fs, std.sys.Stdio } {
-    let zoom: i64 = 0
-    // Added when the machine is too slow for characters this small, until the player chooses.
-    let ease_off: i64 = 0
-    let chosen = false
+priv fn play(mut win: Window, cues: std.sync.Channel<Cue>, trial: f32, had: Options, silent: bool) needs { std.os.Libc, Shared, User, Mac, std.tasks.Tasks, std.sys.Env, std.sys.Fs, std.sys.Stdio } {
+    let o = had
+    let kept = had
+    // Added when the machine is too slow for characters this small, unless the player chose them.
+    let ease_off: u64 = 0
+    let muted = false
+    let level: f32 = -1.0
+    // The options menu: whether it is open, the row chosen, and the gauge the pointer holds.
+    let menu = false
+    let row: i64 = 0
+    let held: i64 = -1
     let strain: f32 = 0.0
     let screen = Screen.new()
-    screen.fit(win.w, win.h, cell_for(win.w, win.h, zoom))
+    screen.fit(win.w, win.h, cell_for(win.w, win.h, o.size, 0))
     let r = Renderer.new(screen.cols(), screen.rows())
     let glass = Glass.new(r.cols * SUB_X, r.rows * SUB_Y)
     let g = Game.new(std.perf.now_ns())
@@ -166,7 +168,7 @@ priv fn play(mut win: Window, cues: std.sync.Channel<Cue>, trial: f32) needs { s
         let dt = minf((now - last).to_f32() / 1000000000.0, 0.05)
         last = now
 
-        let cell = cell_for(win.w, win.h, zoom + ease_off)
+        let cell = cell_for(win.w, win.h, o.size, ease_off)
         if win.w != screen.w || win.h != screen.h || cell != screen.cw { screen.fit(win.w, win.h, cell) }
         let cols = screen.cols()
         let rows = screen.rows()
@@ -194,11 +196,88 @@ priv fn play(mut win: Window, cues: std.sync.Channel<Cue>, trial: f32) needs { s
                 hands.my = rows.to_f32() * (0.5 + 0.15 * (t * 0.9).cos())
             }
         }
-        if hands.full { win.toggle_full() }
-        if hands.grow != 0 {
-            // Only as far as it changes something.
-            if cell_for(win.w, win.h, zoom + ease_off + hands.grow) != cell { zoom += hands.grow }
-            chosen = true
+        let (least, most) = cell_range(win.w, win.h, MANY)
+        if hands.grow > 0 { o.size = std.num.min(cell + 1, most) }
+        if hands.grow < 0 { o.size = std.num.max(cell - 1, least) }
+
+        // The options menu takes the hands to itself while it is open.
+        let button = g.phase == .Title || paused
+        let on_button = button && options_button(cols, rows, paused).has(hands.mx.floor().to_i64(), hands.my.floor().to_i64())
+        if menu {
+            let change = hands.across
+            let press = hands.enter || (hands.fire_hit && !hands.click)
+            let over = option_at(cols, rows, hands.my)
+            if hands.fresh && held < 0 && over >= 0 { row = over }
+            row = (row + hands.along + 2 * OPTION_ROWS.to_i64()) % OPTION_ROWS.to_i64()
+            let (gx, gw) = option_gauge(cols, rows)
+            let along = (hands.mx - gx.to_f32()) / gw.to_f32()
+            if hands.click && over >= 0 {
+                row = over
+                // Left end for less, right half for more, and a gauge goes to where it is touched.
+                if (over == 1 || over == 2) && along > -0.4 && along < 10.0 { held = over } else if over == OPTION_ROWS.to_i64() - 1 { press = true } else if hands.mx < (option_row(cols, rows, 0).x + 12).to_f32() { change = -1 } else if hands.mx >= cols.to_f32() * 0.5 { change = 1 }
+            }
+            if !hands.down { held = -1 }
+            if held >= 0 {
+                let n = clampf(along.ceil(), 0.0, 10.0).to_u64()
+                if held == 1 && !silent && (n != o.volume || muted) {
+                    o.volume = n
+                    muted = false
+                    g.sounds.push(.Pick)
+                } else if held == 2 { o.light = n }
+            }
+            if press && row < OPTION_ROWS.to_i64() - 1 { change = 1 }
+            if change != 0 {
+                let up = change > 0
+                match row {
+                    0 => {
+                        // Automatic sits below the smallest.
+                        if up { o.size = if o.size == 0 { least } else { std.num.min(cell + 1, most) } } else { o.size = if o.size == 0 || cell <= least { 0 } else { cell - 1 } }
+                    }
+                    1 => if !silent {
+                        o.volume = if up { std.num.min(o.volume + 1, 10) } else { o.volume.saturating_sub(1) }
+                        muted = false
+                        g.sounds.push(.Pick)
+                    }
+                    2 => { o.light = if up { std.num.min(o.light + 1, 10) } else { o.light.saturating_sub(1) } }
+                    3 => { o.shake = (o.shake + (if up { 1 } else { 2 })) % 3 }
+                    4 => { hands.full = true }
+                    _ => (),
+                }
+            }
+            if hands.escape || hands.options || (press && row == OPTION_ROWS.to_i64() - 1) {
+                menu = false
+                held = -1
+            }
+            hands.click = false
+            hands.fire_hit = false
+            hands.surge_hit = false
+            hands.storm_hit = false
+            hands.enter = false
+            hands.escape = false
+            hands.pause = false
+            hands.digit = 0
+            // Whatever was pressed here must not fire when the game goes on.
+            hands.down = hands.down && menu
+            hands.keyfire = false
+        } else if hands.options || (hands.click && on_button) {
+            menu = true
+            row = 0
+            if g.phase == .Play { paused = true }
+            hands.click = false
+            hands.fire_hit = false
+            hands.enter = false
+            hands.escape = false
+            hands.pause = false
+            hands.digit = 0
+            hands.down = false
+        }
+        if hands.full {
+            win.toggle_full()
+            o.full = win.full
+        }
+        if !menu && o != kept && trial == 0.0 {
+            kept = o
+            let _ = save_options(o)
         }
         if cols != r.cols || rows != r.rows {
             r.resize(cols, rows)
@@ -206,7 +285,7 @@ priv fn play(mut win: Window, cues: std.sync.Channel<Cue>, trial: f32) needs { s
             glass = Glass.new(cols * SUB_X, rows * SUB_Y)
             if g.phase == .Title { set_title(mut glass) } else { glass.goal = goal }
         }
-        win.pointer(!(g.phase is .Play | .Dying) || paused)
+        win.pointer(!(g.phase is .Play | .Dying) || paused || menu)
 
         // The mouse points; keys push the same pointer around.
         let w = (cols * SUB_X).to_f32()
@@ -220,9 +299,13 @@ priv fn play(mut win: Window, cues: std.sync.Channel<Cue>, trial: f32) needs { s
         }
         ax = clampf(ax + kx * 2.4 * dt, -w / hh, w / hh)
         ay = clampf(ay + ky * 2.4 * dt, -1.0, 1.0)
-        let hover = hover_of(g, cols, rows, hands)
+        let hover = if menu { -1 } else { hover_of(g, cols, rows, hands) }
 
-        if hands.mute { let _ = cues.try_send(Cue { sound: .Pick, pitch: 1.0, gain: 1.0, mute: true }) }
+        if hands.mute { muted = !muted }
+        let loud = if muted { 0.0 } else { o.loud() }
+        // With no sound at all nobody empties the channel.
+        if !silent && loud != level && cues.try_send(Cue { sound: .Pick, pitch: 1.0, gain: 0.0, level: loud }).is_ok() { level = loud }
+        g.sway = o.shake.to_f32() * 0.5
         if hands.escape {
             if g.phase == .Title { break }
             g = Game.new(now)
@@ -279,7 +362,7 @@ priv fn play(mut win: Window, cues: std.sync.Channel<Cue>, trial: f32) needs { s
             .Play | .Dying => { if g.phase == .Dying { glass.goal = 0.30 } }
         }
 
-        if !paused {
+        if !paused && (!menu || g.phase == .Title) {
             // Fixed small steps, so the game plays the same however fast it draws.
             let steps = std.num.max((dt * 120.0).round().to_u64(), 1)
             let step = dt / steps.to_f32()
@@ -300,12 +383,15 @@ priv fn play(mut win: Window, cues: std.sync.Channel<Cue>, trial: f32) needs { s
         for s in g.sounds { let _ = cues.try_send(cue_for(s, g.beats, g.combo)) }
         g.sounds.clear()
 
-        compose(mut r, g, glass, mut slices, best, hover)
-        if paused {
-            r.veil(Rect { x: 0, y: rows.to_i64() / 2 - 4, w: cols.to_i64(), h: 13 }, 0.25)
+        compose(mut r, g, glass, mut slices, best, hover, o.glow(), menu)
+        if menu {
+            r.options(o, row, cell, win.full, if silent { "off, --mute" } else if muted { "off, M turns it on" } else { "" })
+        } else if paused {
+            r.veil(Rect { x: 0, y: rows.to_i64() / 2 - 4, w: cols.to_i64(), h: if r.fine() { 21 } else { 14 } }, 0.25)
             r.banner(cols.to_i64() / 2, rows.to_i64() / 2 - 2, "HELD BREATH", 2, CREAM)
             r.mid(rows.to_i64() / 2 + 4, "click or P to go on      ESC to give up", STRAW)
-        }
+            r.options_button(true, on_button)
+        } else if g.phase == .Title { r.options_button(false, on_button) }
         screen.paint(r)
         win.show(screen.px, screen.w, screen.h)
 
@@ -320,6 +406,9 @@ priv fn play(mut win: Window, cues: std.sync.Channel<Cue>, trial: f32) needs { s
         hands.lost = false
         hands.full = false
         hands.grow = 0
+        hands.across = 0
+        hands.along = 0
+        hands.options = false
         hands.digit = 0
 
         // Sixty a second, or thirty where the machine cannot keep up.
@@ -329,7 +418,7 @@ priv fn play(mut win: Window, cues: std.sync.Channel<Cue>, trial: f32) needs { s
         slow_frames = ease(slow_frames, if spent > 15.0 { 1.0 } else { 0.0 }, 2.0, dt)
         // Still too slow after two seconds of that: larger characters, so fewer of them.
         strain = if spent > 24.0 { strain + dt } else { maxf(strain - dt, 0.0) }
-        if strain > 2.0 && !chosen && ease_off < 4 {
+        if strain > 2.0 && o.size == 0 && ease_off < 4 {
             ease_off += 1
             strain = 0.0
         }
@@ -337,6 +426,7 @@ priv fn play(mut win: Window, cues: std.sync.Channel<Cue>, trial: f32) needs { s
         due = std.num.max(due + gap, now + 1_000_000)
         if due > now + gap { due = now + gap }
     }
+    if o != kept && trial == 0.0 { let _ = save_options(o) }
     if trial > 0.0 {
         let secs = (std.perf.now_ns() - begun).to_f32() / 1000000000.0
         let rate = (frames.to_f32() / secs).round().to_u64()
@@ -350,7 +440,8 @@ const USAGE: str = "sanguine [--window] [--mute]\n  --window  start in a window 
 pub fn main() -> u8 {
     provide { std.Unsafe } { provide { std.sys.Host, std.os.Libc, Shared, User, Mac, Wave, std.tasks.PoolTasks } {
         let silent = false
-        let full = true
+        let had = load_options()
+        let full = had.full
         let trial: f32 = 0.0
         for a in std.os.args() {
             if a == "--mute" { silent = true } else if a == "--window" { full = false } else if a.starts_with("--trial=") { trial = (std.num.parse_u64(a[8..a.len()]) ?? 8).to_f32() } else {
@@ -368,7 +459,7 @@ pub fn main() -> u8 {
         let cues = std.sync.Channel.new<Cue>(256)
         scope {
             let sound = fork { if silent { 0u64 } else { sound_task(cues) } }
-            play(mut win, cues, trial)
+            play(mut win, cues, trial, had, silent)
             let _ = cues.try_send(Cue { sound: .Pick, pitch: 1.0, gain: 0.0, quit: true })
             let heard = std.tasks.Task.join_ok(move sound)
             if trial > 0.0 && !silent { std.sys.Stdio.eprintln("sound: ${heard / 4410} tenths of a second played") }

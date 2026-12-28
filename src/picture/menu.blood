@@ -1,0 +1,118 @@
+/// The options menu, and where its rows and buttons lie for the pointer.
+namespace sanguine
+
+pub const OPTION_ROWS: u64 = 6
+
+/// One lettering column of this picture.
+priv fn unit_of(cols: u64, rows: u64) -> i64 { if cols >= 230 && rows >= 64 { 3 } else { 1 } }
+
+/// Row `i` of the menu. The first, the character size, lies on the middle of the screen, so it stays
+/// under the pointer while the characters change size around it.
+pub fn option_row(cols: u64, rows: u64, i: u64) -> Rect {
+    let u = unit_of(cols, rows)
+    let h: i64 = if u == 3 { if rows >= 100 { 6 } else { 4 } } else if rows >= 40 { 2 } else { 1 }
+    Rect { x: cols.to_i64() / 2 - 25 * u, y: rows.to_i64() / 2 - h / 2 + i.to_i64() * h, w: 50 * u, h }
+}
+
+/// Where the gauge of a row starts, and how wide one of its ten steps is.
+pub fn option_gauge(cols: u64, rows: u64) -> (i64, i64) {
+    let u = unit_of(cols, rows)
+    (cols.to_i64() / 2 + u, 2 * u)
+}
+
+/// Which row the pointer is on, or -1. Only its height counts.
+pub fn option_at(cols: u64, rows: u64, y: f32) -> i64 {
+    for i in 0..OPTION_ROWS {
+        let b = option_row(cols, rows, i)
+        if y >= b.y.to_f32() && y < (b.y + b.h).to_f32() { return i.to_i64() }
+    }
+    -1
+}
+
+/// The button that opens the menu: in the corner of the title, or under the words of a pause.
+pub fn options_button(cols: u64, rows: u64, paused: bool) -> Rect {
+    let u = unit_of(cols, rows)
+    let w = 11 * u + 2
+    let h: i64 = if u == 3 { 5 } else { 3 }
+    if paused { Rect { x: (cols.to_i64() - w) / 2, y: rows.to_i64() / 2 + (if u == 3 { 9 } else { 6 }), w, h } } else { Rect { x: cols.to_i64() - w - u, y: 0, w, h } }
+}
+
+pub fn Renderer.options_button(mut r: Renderer, paused: bool, on: bool) {
+    let b = options_button(r.cols, r.rows, paused)
+    r.panel(b, if on { CREAM } else { RUST }, 0.4)
+    r.say(b.x + 1 + r.span("  "), b.y + 1, "OPTIONS", if on { CREAM } else { SCARLET })
+}
+
+/// Draws the menu over the picture. `at` is the row chosen, `cell` the width of a character now.
+pub fn Renderer.options(mut r: Renderer, o: Options, at: i64, cell: u64, full: bool, sound: str) {
+    let u = r.span(" ")
+    let mid = r.cols.to_i64() / 2
+    let first = option_row(r.cols, r.rows, 0)
+    let last = option_row(r.cols, r.rows, OPTION_ROWS - 1)
+    let head = first.y - (if r.fine() { 10 } else { 3 })
+    let foot = last.y + last.h + (if r.fine() { 1 } else { 0 })
+    r.panel(Rect { x: first.x - 2 * u, y: head - 2, w: first.w + 4 * u, h: foot + r.line() + 2 - head + 2 }, RUST, 0.10)
+    r.banner(mid, head, "OPTIONS", if r.fine() { 2 } else { 1 }, CREAM)
+    let names: [str; 6] = ["Character size", "Volume", "Brightness", "Screen shake", "Full screen", "Back"]
+    let px = "$cell x ${cell * 2}"
+    let hints: [str; 6] = [
+        "${r.cols} x ${r.rows} characters on your screen.", "M turns the sound off and on at any time.", "How bright the vessels are.",
+        "How much blows shake the picture.", "F11 does the same at any time.", "",
+    ]
+    let (gx, gw) = option_gauge(r.cols, r.rows)
+    for i in 0..OPTION_ROWS {
+        let b = option_row(r.cols, r.rows, i)
+        let y = b.y + (b.h - (if r.fine() { 3 } else { 1 })) / 2
+        let on = at == i.to_i64()
+        let c = if on { CREAM } else { STRAW.scale(0.75) }
+        if i == OPTION_ROWS - 1 {
+            r.say(mid - r.span(names[i]) / 2, y, names[i], c)
+            if on {
+                r.say(mid - r.span(names[i]) / 2 - 2 * u, y, ">", HELP)
+                r.say(mid + r.span(names[i]) / 2 + u, y, "<", HELP)
+            }
+            continue
+        }
+        let arrow = if on { HELP } else { SLATE }
+        r.say(b.x + u, y, "<", arrow)
+        r.say(b.x + b.w - 2 * u, y, ">", arrow)
+        r.say(b.x + 4 * u, y, names[i], c)
+        if i == 1 && sound.len() > 0 {
+            r.say(gx, y, sound, c)
+            continue
+        }
+        if i == 1 || i == 2 {
+            let n = if i == 1 { o.volume } else { o.light }
+            r.gauge(gx, y, gw * 10, if r.fine() { 3 } else { 1 }, n.to_f32() / 10.0, if on { HELP } else { STRAW.scale(0.75) })
+            continue
+        }
+        let value: str = match i {
+            0 => if o.size == 0 { "automatic, $px" } else { "$px pixels" },
+            3 => if o.shake == 0 { "off" } else if o.shake == 1 { "half" } else { "full" },
+            _ => if full { "on" } else { "off" },
+        }
+        r.say(gx, y, value, c)
+    }
+    if at >= 0 { r.centre_small(foot, hints[at.to_u64()]) }
+}
+
+/// A quiet line of help in the middle.
+priv fn Renderer.centre_small(mut r: Renderer, y: i64, s: str) { r.mid(y, s, STRAW.scale(0.7)) }
+
+test "every row and button fits, from the smallest picture to the largest" {
+    let sizes: [(u64, u64); 6] = [(80, 24), (120, 40), (229, 63), (230, 64), (480, 135), (640, 180)]
+    for s in sizes {
+        let last = option_row(s.0, s.1, OPTION_ROWS - 1)
+        let foot: i64 = if s.0 >= 230 { 8 } else { 3 }
+        assert last.y + last.h + foot <= s.1.to_i64() + 1
+        assert last.x >= 2
+        for i in 0..OPTION_ROWS {
+            let b = option_row(s.0, s.1, i)
+            assert option_at(s.0, s.1, b.y.to_f32() + 0.5) == i.to_i64()
+        }
+        for p in [true, false] {
+            let b = options_button(s.0, s.1, p)
+            assert b.y >= 0 && b.y + b.h <= s.1.to_i64() && b.x + b.w <= s.0.to_i64()
+        }
+    }
+}

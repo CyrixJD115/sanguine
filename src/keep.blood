@@ -1,0 +1,76 @@
+/// What is kept between games: the player's options and the best score, as small text files.
+namespace sanguine
+
+/// What the player chose in the options menu.
+@derive(Copy, Eq, Show)
+pub struct Options {
+    /// How wide a character is, in pixels, or 0 to let the game choose.
+    pub size: u64 = 0
+    /// From 0 to 10.
+    pub volume: u64 = 10
+    /// How bright the world is, from 0 to 10. 5 is as it was painted.
+    pub light: u64 = 5
+    /// How much blows shake the picture: 0 not at all, 1 half, 2 fully.
+    pub shake: u64 = 2
+    pub full: bool = true
+}
+
+/// Reads options written by `text`. Whatever is missing, unknown or out of range stays as it was.
+pub fn Options.read(text: str) -> Options {
+    let o = Options {}
+    for line in text.lines() {
+        let words: Vec<str> = []
+        for w in line.trim().split(" ") { words.push(w.clone()) }
+        if words.len() != 2 { continue }
+        let name = words[0]
+        let n = std.num.parse_u64(words[1]) ?? 999
+        if name == "size" && n <= 64 { o.size = n }
+        if name == "volume" && n <= 10 { o.volume = n }
+        if name == "light" && n <= 10 { o.light = n }
+        if name == "shake" && n <= 2 { o.shake = n }
+        if name == "full" && n <= 1 { o.full = n != 0 }
+    }
+    o
+}
+
+pub fn Options.text(o: Options) -> str { "size ${o.size}\nvolume ${o.volume}\nlight ${o.light}\nshake ${o.shake}\nfull ${if o.full { 1u64 } else { 0u64 }}\n" }
+
+/// What the world's brightness is multiplied by.
+pub fn Options.glow(o: Options) -> f32 { ((o.light.to_f32() - 5.0) * 0.12).exp() }
+
+/// How loud the mixer should be. Squared, because that is how ears count.
+pub fn Options.loud(o: Options) -> f32 { o.volume.to_f32() * o.volume.to_f32() / 100.0 * FULL_LEVEL }
+
+priv fn keep_path() -> Option<str> needs { std.sys.Env } {
+    if std.os.target() is .Windows && std.sys.Env.var("LOCALAPPDATA") is .Some(d) { return .Some(std.path.join(d, "sanguine")) }
+    if std.sys.Env.var("XDG_DATA_HOME") is .Some(d) && d.len() > 0 { return .Some(std.path.join(d, "sanguine")) }
+    if std.sys.Env.var("HOME") is .Some(d) { return .Some(std.path.join(d, ".local/share/sanguine")) }
+    .None
+}
+
+priv fn load(name: str) -> str needs { std.sys.Env, std.sys.Fs } {
+    let .Some(dir) = keep_path() else { return "" }
+    std.sys.Fs.read_text(std.path.join(dir, name)) ?? ""
+}
+
+/// Losing one of these is not worth interrupting anyone for, so failures only skip the save.
+priv fn save(name: str, text: str) -> bool needs { std.sys.Env, std.sys.Fs } {
+    let .Some(dir) = keep_path() else { return false }
+    try {
+        std.sys.Fs.make_dir_all(dir)?
+        std.sys.write_text(std.path.join(dir, name), text)?
+        true
+    } catch { std.sys.IoError { .. } => false }
+}
+
+pub fn load_best() -> u64 needs { std.sys.Env, std.sys.Fs } { std.num.parse_u64(load("best").trim()) ?? 0 }
+pub fn save_best(n: u64) -> bool needs { std.sys.Env, std.sys.Fs } { save("best", "$n\n") }
+pub fn load_options() -> Options needs { std.sys.Env, std.sys.Fs } { Options.read(load("options")) }
+pub fn save_options(o: Options) -> bool needs { std.sys.Env, std.sys.Fs } { save("options", o.text()) }
+
+test "options survive being saved, and rubbish leaves the usual ones" {
+    let o = Options { size: 7, volume: 3, light: 9, shake: 0, full: false }
+    assert Options.read(o.text()) == o
+    assert Options.read("") == Options {}
+    assert Options.read("volume 99\nsize\nlight -3\nshake x\n\nnoise 4") == Options {}
+}

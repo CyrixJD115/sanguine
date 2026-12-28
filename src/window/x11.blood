@@ -322,6 +322,7 @@ priv fn X11.act(x: X11, code: u8) -> Act {
     match x.syms[code.to_u64()] {
         'm' => return .Mute,
         'p' => return .Pause,
+        'o' => return .Options,
         '=' | '+' | 0xffab => return .Bigger,
         '-' | 0xffad => return .Smaller,
         _ => (),

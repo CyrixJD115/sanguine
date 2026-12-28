@@ -24,8 +24,17 @@ The game is not signed, which is why Windows and macOS ask. To build it yourself
     blood build -o sanguine
     ./sanguine            # --window: not the whole screen, --mute: no sound
 
-`+` and `-` change the size of the characters while you play, and F11 leaves or fills the screen. On a slow
-computer the game makes its characters larger by itself, until it runs smoothly.
+## Options
+
+Press **O**, or click *Options* on the title or while paused. The game remembers what you choose.
+
+| | |
+|---|---|
+| Character size | from 3 x 6 pixels up. *Automatic* suits the screen, and makes characters larger on a slow computer. `+` and `-` change it while you play |
+| Volume | M turns the sound off and on at any time |
+| Brightness | of the vessels and everything in them |
+| Screen shake | full, half or off |
+| Full screen | or press F11 |
 
 ## Colours
 
@@ -43,7 +52,7 @@ computer the game makes its characters larger by itself, until it runs smoothly.
 | Right click, Shift or E | surge: dash through anything, unhurt |
 | F or middle click | storm, when charged |
 | 1 2 3 or click | choose a difficulty or a mutation |
-| P, M, Esc | hold your breath, sound, leave |
+| P, O, M, Esc | hold your breath, options, sound, leave |
 
 ## How it works
 
@@ -65,6 +74,7 @@ Your rank at the end is a blood type. O- is the rarest.
     src/
       main.blood             the loop: hands in, picture out
       math.blood             vectors and easing
+      keep.blood             remembers your options and best score
       game/
         game.blood           the rules: enemies, shots, forks, scoring, the boss
         vessel.blood         the shape of the vessels and where they fork
@@ -76,6 +86,7 @@ Your rank at the end is a blood type. O- is the rarest.
         screen.blood         turns characters into pixels
         glass.blood          the blood on the lens
         hud.blood            gauges, menus, signs and lettering
+        menu.blood           the options menu
         frame.blood          puts one frame together from all of these
       window/
         window.blood         one window, the same to the game on every system

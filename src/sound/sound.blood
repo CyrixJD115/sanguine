@@ -4,8 +4,9 @@ namespace sanguine
 
 pub const RATE: f32 = 44100.0
 
+/// A sound to play or, with a `level` of 0 or more, how loud everything is from now on.
 @derive(Copy)
-pub struct Cue { pub sound: Sound, pub pitch: f32, pub gain: f32, pub quit: bool = false, pub mute: bool = false }
+pub struct Cue { pub sound: Sound, pub pitch: f32, pub gain: f32, pub quit: bool = false, pub level: f32 = -1.0 }
 
 @derive(Copy)
 pub struct Voice { pub sound: Sound, pub t: f32, pub pitch: f32, pub gain: f32, pub seed: u32, pub lp: f32 }
@@ -111,12 +112,15 @@ pub fn cue_for(s: Sound, beats: u64, combo: u64) -> Cue {
     Cue { sound: s, pitch, gain: 1.0 }
 }
 
-pub struct Mixer { pub voices: Vec<Voice>, pub seed: u32, pub flow: f32, pub flow2: f32, pub swell: f32, pub muted: bool, pub level: f32 }
-pub fn Mixer.new() -> Mixer { Mixer { voices: [], seed: 7, flow: 0.0, flow2: 0.0, swell: 0.0, muted: false, level: 0.0 } }
+/// The mixer's level at full volume.
+pub const FULL_LEVEL: f32 = 0.72
+
+pub struct Mixer { pub voices: Vec<Voice>, pub seed: u32, pub flow: f32, pub flow2: f32, pub swell: f32, pub want: f32, pub level: f32 }
+pub fn Mixer.new() -> Mixer { Mixer { voices: [], seed: 7, flow: 0.0, flow2: 0.0, swell: 0.0, want: FULL_LEVEL, level: 0.0 } }
 
 pub fn Mixer.play(mut m: Mixer, c: Cue) {
-    if c.mute {
-        m.muted = !m.muted
+    if c.level >= 0.0 {
+        m.want = c.level
         return
     }
     if c.sound == .Lub { m.swell = 1.0 }
@@ -137,7 +141,7 @@ pub fn Mixer.mix(mut m: Mixer, n: u64, mut out: std.bytes.Bytes) {
         m.flow2 += (m.flow - m.flow2) * 0.05
         let sum = (m.flow2 * 1.6) * (0.16 + 0.55 * m.swell)
         for v in mut m.voices { sum += v.sample(noise) }
-        m.level += ((if m.muted { 0.0 } else { 0.72 }) - m.level) * 0.001
+        m.level += (m.want - m.level) * 0.001
         let x = sum * m.level
         // Soft clip: loud moments thicken instead of cracking.
         let y = x / (1.0 + x.abs() * 0.55)

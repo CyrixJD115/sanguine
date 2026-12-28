@@ -1,8 +1,9 @@
 /// One finished frame: world, liquid on the glass, then the display over both.
 namespace sanguine
 
-/// Draws everything into the renderer's rows. `hover` is the choice under the pointer, or -1.
-pub fn compose(mut r: Renderer, g: Game, glass: Glass, mut slices: Vec<Slice>, best: u64, hover: i64) needs { std.tasks.Tasks } {
+/// Draws everything into the renderer's rows. `hover` is the choice under the
+/// pointer, or -1. `glow` brightens the world, and `bare` leaves the title's words out.
+pub fn compose(mut r: Renderer, g: Game, glass: Glass, mut slices: Vec<Slice>, best: u64, hover: i64, glow: f32 = 1.0, bare: bool = false) needs { std.tasks.Tasks } {
     let sc = g.scene(r.cols, r.rows, mut slices)
     if g.phase == .Mutate {
         sc.bodies.clear()
@@ -36,10 +37,11 @@ pub fn compose(mut r: Renderer, g: Game, glass: Glass, mut slices: Vec<Slice>, b
         }
         sc.exposure = maxf(sc.exposure, 0.95)
     }
+    sc.exposure *= glow
     glass.paint(mut r.lens)
     r.draw(sc)
     match g.phase {
-        .Title => r.title(g, best, hover),
+        .Title => { if !bare { r.title(g, best, hover) } }
         .Play | .Dying => r.hud(g),
         .Mutate => r.genes(g, hover),
         .Dead | .Won => r.ending(g, best),
