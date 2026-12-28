@@ -28,7 +28,7 @@ jobs:
     runs-on: ${{ matrix.runner }}
     timeout-minutes: 20
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v5
       - name: Install Blood
         run: |
           sudo apt-get update -qq
@@ -52,10 +52,10 @@ jobs:
           sleep 3;  xwd -root -silent | convert xwd:- shots/linux-${{ matrix.arch }}-title.png
           sleep 7; xwd -root -silent | convert xwd:- shots/linux-${{ matrix.arch }}-play.png
           wait $P
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@v5
         if: always()
         with: { name: "linux-${{ matrix.arch }}", path: out }
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@v5
         if: always()
         with: { name: "shots-linux-${{ matrix.arch }}", path: shots }
 
@@ -63,7 +63,7 @@ jobs:
     runs-on: macos-15
     timeout-minutes: 20
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v5
       - name: Install Blood
         run: |
           echo "$HOME/.blood/bin" >> "$GITHUB_PATH"
@@ -96,10 +96,16 @@ jobs:
             sleep 7; screencapture -x shots/macos$how-play.png || true
             wait $P
           done
-      - uses: actions/upload-artifact@v4
+          # Real key presses: 2 to start, P to hold, P, Esc to the title, Esc to leave.
+          ./Sanguine.app/Contents/MacOS/sanguine --window & P=$!
+          press() { osascript -e "tell application \"System Events\" to key code $1"; sleep 1; }
+          sleep 3; press 19; sleep 1; press 35; screencapture -x shots/macos-keys.png
+          press 35; press 53; press 53; sleep 1
+          if kill -0 $P 2>/dev/null; then echo "::warning::the keys did not reach the game"; kill $P; else wait $P; echo "keys reached the game"; fi
+      - uses: actions/upload-artifact@v5
         if: always()
         with: { name: macos-arm64, path: out }
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@v5
         if: always()
         with: { name: shots-macos, path: shots }
 
@@ -108,7 +114,7 @@ jobs:
     timeout-minutes: 25
     defaults: { run: { shell: pwsh } }
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v5
       - uses: ilammy/msvc-dev-cmd@v1
       - name: Install Blood
         run: |
@@ -140,10 +146,10 @@ jobs:
             Get-Content log.txt
             if ($p.ExitCode -ne 0) { throw "it ended with $($p.ExitCode)" }
           }
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@v5
         if: always()
         with: { name: windows-x64, path: out }
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@v5
         if: always()
         with: { name: shots-windows, path: shots }
 
@@ -154,7 +160,7 @@ jobs:
     permissions:
       contents: write
     steps:
-      - uses: actions/download-artifact@v4
+      - uses: actions/download-artifact@v5
         with: { path: all, pattern: "*64" }
       - run: gh release create "$GITHUB_REF_NAME" --repo "$GITHUB_REPOSITORY" --title "SANGUINE $GITHUB_REF_NAME" --generate-notes $(find all -type f)
         env:

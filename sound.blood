@@ -148,8 +148,9 @@ pub fn Mixer.mix(mut m: Mixer, n: u64, mut out: std.bytes.Bytes) {
     m.voices.retain { v => v.t < length_of(v.sound) }
 }
 
-/// Plays cues until told to stop, by whatever way this system takes sound.
-pub fn sound_task(cues: std.sync.Channel<Cue>) needs { std.sys.Process, std.tasks.Tasks, Wave, Mac, std.Unsafe } {
+/// Plays cues until told to stop, by whatever way this system takes sound. Answers how many samples
+/// the system took: none when it has no way to play them, and the game is then silent.
+pub fn sound_task(cues: std.sync.Channel<Cue>) -> u64 needs { std.sys.Process, std.tasks.Tasks, Wave, Mac, std.Unsafe } {
     match std.os.target() {
         .Windows => sound_win(cues),
         .MacOs => sound_mac(cues),
@@ -194,12 +195,13 @@ priv fn lay_piece(m: [u8], to: u64) needs { std.Unsafe } {
     for i in 0..m.len() { p.write_at(i, m[i]) }
 }
 
-priv fn sound_win(cues: std.sync.Channel<Cue>) needs { Wave, std.tasks.Tasks, std.Unsafe } {
-    if !(std.os.target() is .Windows) { return }
+priv fn sound_win(cues: std.sync.Channel<Cue>) -> u64 needs { Wave, std.tasks.Tasks, std.Unsafe } {
+    if !(std.os.target() is .Windows) { return 0 }
     let out = Slot { v: 0 }
     // -1 is whichever device the player chose.
-    if Wave.open(mut out, 0xffff_ffff, WaveKind { tag: 1, ways: 2, rate: 44100, bytes: 176400, align: 4, bits: 16, more: 0 }, 0, 0, 0) != 0 { return }
+    if Wave.open(mut out, 0xffff_ffff, WaveKind { tag: 1, ways: 2, rate: 44100, bytes: 176400, align: 4, bits: 16, more: 0 }, 0, 0, 0) != 0 { return 0 }
     let m = Mixer.new()
+    let done: u64 = 0
     let buf = std.bytes.Bytes.with_capacity(PIECE * 4)
     let heads: [u64; 4] = [0, 0, 0, 0]
     for i in 0..WAITING {
@@ -214,12 +216,13 @@ priv fn sound_win(cues: std.sync.Channel<Cue>) needs { Wave, std.tasks.Tasks, st
             buf.clear()
             m.mix(PIECE, mut buf)
             lay_piece(buf, heads[i] + 48)
-            let _ = Wave.play(out.v, heads[i], 48)
+            if Wave.play(out.v, heads[i], 48) == 0 { done += PIECE }
         }
         try { std.tasks.sleep(std.time.millis(4))? } catch { std.tasks.Cancelled { .. } => break }
     }
     let _ = Wave.reset(out.v)
     let _ = Wave.close(out.v)
+    done
 }
 
 /// How Core Audio is told what the samples are.
@@ -235,23 +238,23 @@ fn piece_done(count: u64, _queue: u64, _piece: u64) {
     }
 }
 
-priv fn sound_mac(cues: std.sync.Channel<Cue>) needs { Mac, std.tasks.Tasks, std.Unsafe } {
-    if !(std.os.target() is .MacOs) { return }
+priv fn sound_mac(cues: std.sync.Channel<Cue>) -> u64 needs { Mac, std.tasks.Tasks, std.Unsafe } {
+    if !(std.os.target() is .MacOs) { return 0 }
     let kit = Mac.dlopen(c"/System/Library/Frameworks/AudioToolbox.framework/AudioToolbox", 9)
-    if kit == 0 { return }
+    if kit == 0 { return 0 }
     let count = Mac.one(Mac.dlsym(kit, c"malloc"), 8)
     std.ffi.MutPtr.from_raw<u64>(count).write(0)
     // 'lpcm', whole signed samples packed together.
     let kind = MacSound { rate: 44100.0, kind: 0x6c70_636d, flags: 12, packet: 4, each: 1, frame: 4, ways: 2, bits: 16, more: 0 }
     let queue = Slot { v: 0 }
-    if Mac.queue_open(Mac.dlsym(kit, c"AudioQueueNewOutput"), kind, Mac.piece_done(), count, 0, 0, 0, mut queue) != 0 { return }
+    if Mac.queue_open(Mac.dlsym(kit, c"AudioQueueNewOutput"), kind, Mac.piece_done(), count, 0, 0, 0, mut queue) != 0 { return 0 }
     let give = Mac.dlsym(kit, c"AudioQueueEnqueueBuffer")
     let m = Mixer.new()
     let buf = std.bytes.Bytes.with_capacity(PIECE * 4)
     let pieces: [u64; 4] = [0, 0, 0, 0]
     for i in 0..WAITING {
         let one = Slot { v: 0 }
-        if Mac.queue_room(Mac.dlsym(kit, c"AudioQueueAllocateBuffer"), queue.v, (PIECE * 4).to_u32(), mut one) != 0 { return }
+        if Mac.queue_room(Mac.dlsym(kit, c"AudioQueueAllocateBuffer"), queue.v, (PIECE * 4).to_u32(), mut one) != 0 { return 0 }
         pieces[i] = one.v
     }
     let given: u64 = 0
@@ -270,10 +273,11 @@ priv fn sound_mac(cues: std.sync.Channel<Cue>) needs { Mac, std.tasks.Tasks, std
         try { std.tasks.sleep(std.time.millis(4))? } catch { std.tasks.Cancelled { .. } => break }
     }
     let _ = Mac.queue_end(Mac.dlsym(kit, c"AudioQueueDispose"), queue.v, 1)
+    std.ffi.MutPtr.from_raw<u64>(count).read() * PIECE
 }
 
 /// On Linux a player of the desktop's own listens at the end of a pipe.
-priv fn sound_pipe(cues: std.sync.Channel<Cue>) needs { std.sys.Process, std.tasks.Tasks } {
+priv fn sound_pipe(cues: std.sync.Channel<Cue>) -> u64 needs { std.sys.Process, std.tasks.Tasks } {
     let players: [(str, str); 3] = [
         ("pacat", "--playback --raw --format=s16le --rate=44100 --channels=2 --latency-msec=40 --client-name=sanguine"),
         ("pw-cat", "-p --raw --format s16 --rate 44100 --channels 2 --latency 40ms -"),
@@ -288,22 +292,22 @@ priv fn sound_pipe(cues: std.sync.Channel<Cue>) needs { std.sys.Process, std.tas
             let pipe = std.sys.spawn_stdin(cmd)?
             let ok = try {
                 feed(mut pipe, cues)?
-                true
-            } catch { std.sys.IoError { .. } => false }
+            } catch { std.sys.IoError { .. } => 0 }
             std.sys.PipeChild.abort(move pipe)
             ok
-        } catch { std.sys.IoError { .. } => false }
-        if ran { return }
+        } catch { std.sys.IoError { .. } => 0 }
+        if ran > 0 { return ran }
     }
+    0
 }
 
-priv fn feed(mut pipe: std.sys.PipeChild, cues: std.sync.Channel<Cue>) needs { std.sys.Process, std.tasks.Tasks } fails { std.sys.IoError } {
+priv fn feed(mut pipe: std.sys.PipeChild, cues: std.sync.Channel<Cue>) -> u64 needs { std.sys.Process, std.tasks.Tasks } fails { std.sys.IoError } {
     let m = Mixer.new()
     let buf = std.bytes.Bytes.with_capacity(16384)
     let start = std.perf.now_ns()
     let done: u64 = 0
     loop {
-        if !m.obey(cues) { return }
+        if !m.obey(cues) { return std.num.max(done, 1) }
         let due = (std.perf.now_ns() - start) * 441 / 10_000_000 + 2400
         if due > done {
             let n = std.num.min(due - done, 4096)
@@ -313,7 +317,7 @@ priv fn feed(mut pipe: std.sys.PipeChild, cues: std.sync.Channel<Cue>) needs { s
             // After a stall, skip ahead instead of playing late.
             done = if due - done > 8192 { due } else { done + n }
         }
-        try { std.tasks.sleep(std.time.millis(5))? } catch { std.tasks.Cancelled { .. } => return }
+        try { std.tasks.sleep(std.time.millis(5))? } catch { std.tasks.Cancelled { .. } => return done }
     }
 }
 

@@ -136,6 +136,10 @@ priv fn cell_for(w: u64, h: u64, zoom: i64) -> u64 {
 /// says how it went, which is how it is tested on systems with nobody in front of them.
 priv fn play(mut win: Window, cues: std.sync.Channel<Cue>, trial: f32) needs { std.os.Libc, Shared, User, Mac, std.tasks.Tasks, std.sys.Env, std.sys.Fs, std.sys.Stdio } {
     let zoom: i64 = 0
+    // Added when the machine is too slow for characters this small, until the player chooses.
+    let ease_off: i64 = 0
+    let chosen = false
+    let strain: f32 = 0.0
     let screen = Screen.new()
     screen.fit(win.w, win.h, cell_for(win.w, win.h, zoom))
     let r = Renderer.new(screen.cols(), screen.rows())
@@ -162,7 +166,7 @@ priv fn play(mut win: Window, cues: std.sync.Channel<Cue>, trial: f32) needs { s
         let dt = minf((now - last).to_f32() / 1000000000.0, 0.05)
         last = now
 
-        let cell = cell_for(win.w, win.h, zoom)
+        let cell = cell_for(win.w, win.h, zoom + ease_off)
         if win.w != screen.w || win.h != screen.h || cell != screen.cw { screen.fit(win.w, win.h, cell) }
         let cols = screen.cols()
         let rows = screen.rows()
@@ -193,7 +197,8 @@ priv fn play(mut win: Window, cues: std.sync.Channel<Cue>, trial: f32) needs { s
         if hands.full { win.toggle_full() }
         if hands.grow != 0 {
             // Only as far as it changes something.
-            if cell_for(win.w, win.h, zoom + hands.grow) != cell { zoom += hands.grow }
+            if cell_for(win.w, win.h, zoom + ease_off + hands.grow) != cell { zoom += hands.grow }
+            chosen = true
         }
         if cols != r.cols || rows != r.rows {
             r.resize(cols, rows)
@@ -322,6 +327,12 @@ priv fn play(mut win: Window, cues: std.sync.Channel<Cue>, trial: f32) needs { s
         frames += 1
         work += spent
         slow_frames = ease(slow_frames, if spent > 15.0 { 1.0 } else { 0.0 }, 2.0, dt)
+        // Still too slow after two seconds of that: larger characters, so fewer of them.
+        strain = if spent > 24.0 { strain + dt } else { maxf(strain - dt, 0.0) }
+        if strain > 2.0 && !chosen && ease_off < 4 {
+            ease_off += 1
+            strain = 0.0
+        }
         let gap: u64 = if slow_frames > 0.5 { 33_333_333 } else { 16_666_667 }
         due = std.num.max(due + gap, now + 1_000_000)
         if due > now + gap { due = now + gap }
@@ -330,7 +341,7 @@ priv fn play(mut win: Window, cues: std.sync.Channel<Cue>, trial: f32) needs { s
         let secs = (std.perf.now_ns() - begun).to_f32() / 1000000000.0
         let rate = (frames.to_f32() / secs).round().to_u64()
         let each = (work / maxf(frames.to_f32(), 1.0) * 10.0).round().to_u64()
-        std.sys.Stdio.eprintln("played ${secs.round().to_u64()} s in ${screen.w} x ${screen.h} pixels, ${r.cols} x ${r.rows} characters: $rate frames a second, ${each / 10}.${each % 10} ms each, phase ${g.phase}")
+        std.sys.Stdio.eprintln("played ${secs.round().to_u64()} s in ${screen.w} x ${screen.h} pixels, ${r.cols} x ${r.rows} characters of ${screen.cw} x ${screen.ch}: $rate frames a second, ${each / 10}.${each % 10} ms each, phase ${g.phase}")
     }
 }
 
@@ -356,10 +367,11 @@ pub fn main() -> u8 {
         }
         let cues = std.sync.Channel.new<Cue>(256)
         scope {
-            let sound = fork { if !silent { sound_task(cues) } }
+            let sound = fork { if silent { 0u64 } else { sound_task(cues) } }
             play(mut win, cues, trial)
             let _ = cues.try_send(Cue { sound: .Pick, pitch: 1.0, gain: 0.0, quit: true })
-            std.tasks.Task.join_ok(move sound)
+            let heard = std.tasks.Task.join_ok(move sound)
+            if trial > 0.0 && !silent { std.sys.Stdio.eprintln("sound: ${heard / 4410} tenths of a second played") }
         }
         std.sync.Channel.release(move cues)
         win.close()

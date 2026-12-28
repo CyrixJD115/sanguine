@@ -24,7 +24,8 @@ The game is not signed, which is why Windows and macOS ask. To build it yourself
     blood build -o sanguine
     ./sanguine            # --window: not the whole screen, --mute: no sound
 
-`+` and `-` change the size of the characters while you play, and F11 leaves or fills the screen.
+`+` and `-` change the size of the characters while you play, and F11 leaves or fills the screen. On a slow
+computer the game makes its characters larger by itself, until it runs smoothly.
 
 ## Colours
 
